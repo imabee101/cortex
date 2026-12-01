@@ -10,8 +10,8 @@ User=imma
 ExecStartPre=/bin/sh -c 'echo "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439  /opt/cortex/models/Qwen3-Embedding-0.6B-Q8_0.gguf" | sha256sum -c --quiet -'
 ExecStart=/home/imma/projects/llm/.opt/llama.cpp/bin/llama-server \
   --model /opt/cortex/models/Qwen3-Embedding-0.6B-Q8_0.gguf --alias Qwen3-Embedding-0.6B \
-  --embeddings --pooling last --parallel 2 --ctx-size 16384 --batch-size 8192 --ubatch-size 8192 \
-  --device none --n-gpu-layers 0 --threads 6 --host 127.0.0.1 --port 8081 --api-key-file /etc/llm/api-key
+  --embeddings --pooling last --parallel 2 --ctx-size 4096 --batch-size 2048 --ubatch-size 2048 \
+  --device none --n-gpu-layers 0 --threads 4 --host 127.0.0.1 --port 8081 --api-key-file /etc/llm/api-key
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

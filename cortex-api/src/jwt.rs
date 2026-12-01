@@ -2,9 +2,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use rsa::BigUint;
+use rsa::Pkcs1v15Sign;
 use rsa::RsaPrivateKey;
+use rsa::RsaPublicKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+use rsa::traits::PublicKeyParts;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -34,6 +36,7 @@ pub struct PublicJwk {
     pub kid: String,
     pub n: String,
     pub e: String,
+    pub(crate) key: RsaPublicKey,
 }
 
 pub struct SigningKey {
@@ -75,6 +78,7 @@ pub fn public_jwk(kid: &str, key: &RsaPrivateKey) -> PublicJwk {
         kid: kid.to_owned(),
         n: URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
         e: URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+        key: public,
     }
 }
 
@@ -108,6 +112,12 @@ pub struct AccessClaims {
 
 pub fn verify_access(token: &str, keys: &[PublicJwk]) -> Result<AccessClaims, JwtError> {
     let payload = verify_payload(token, keys)?;
+    if payload.get("iss").and_then(|v| v.as_str()) != Some(crate::ISSUER) {
+        return Err(JwtError::Claims);
+    }
+    if payload.get("aud").and_then(|v| v.as_str()) != Some(crate::CLIENT_ID) {
+        return Err(JwtError::Claims);
+    }
     let sub = payload
         .get("sub")
         .and_then(|v| v.as_str())
@@ -131,13 +141,16 @@ pub fn verify_payload(token: &str, keys: &[PublicJwk]) -> Result<Value, JwtError
         .iter()
         .find(|k| k.kid == kid)
         .ok_or(JwtError::Signature)?;
-    verify_with_components(&input, &sig, &jwk.n, &jwk.e)?;
+    rs256_verify(&jwk.key, input.as_bytes(), &sig)?;
     claims_from_body(&body)
 }
 
 pub fn verify_with_jwk(token: &str, n_b64: &str, e_b64: &str) -> Result<Value, JwtError> {
     let (input, _header, sig, body) = split_token(token)?;
-    verify_with_components(&input, &sig, n_b64, e_b64)?;
+    let n = jwk_int(n_b64)?;
+    let e = jwk_int(e_b64)?;
+    let key = RsaPublicKey::new(n, e).map_err(|_| JwtError::Signature)?;
+    rs256_verify(&key, input.as_bytes(), &sig)?;
     claims_from_body(&body)
 }
 
@@ -177,17 +190,6 @@ fn claims_from_body(body: &[u8]) -> Result<Value, JwtError> {
     Ok(claims)
 }
 
-fn verify_with_components(
-    input: &str,
-    sig: &[u8],
-    n_b64: &str,
-    e_b64: &str,
-) -> Result<(), JwtError> {
-    let n = jwk_int(n_b64)?;
-    let e = jwk_int(e_b64)?;
-    rs256_verify(&n, &e, input.as_bytes(), sig)
-}
-
 fn jwk_int(b64: &str) -> Result<BigUint, JwtError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(b64)
@@ -203,65 +205,25 @@ const SHA256_DIGESTINFO_PREFIX: [u8; 19] = [
     0x00, 0x04, 0x20,
 ];
 
-fn emsa_pkcs1_sha256(digest: &[u8], k: usize) -> Result<Vec<u8>, JwtError> {
-    if digest.len() != 32 {
-        return Err(JwtError::Signature);
-    }
-    let t_len = SHA256_DIGESTINFO_PREFIX.len() + digest.len();
-    if k < t_len + 11 {
-        return Err(JwtError::Signature);
-    }
-    let mut em = vec![0u8; k];
-    em[1] = 0x01;
-    let separator = k - t_len - 1;
-    em[2..separator].fill(0xff);
-    em[separator] = 0x00;
-    let t_at = separator + 1;
-    em[t_at..t_at + SHA256_DIGESTINFO_PREFIX.len()].copy_from_slice(&SHA256_DIGESTINFO_PREFIX);
-    em[t_at + SHA256_DIGESTINFO_PREFIX.len()..].copy_from_slice(digest);
-    Ok(em)
-}
-
-fn i2osp(value: &BigUint, k: usize) -> Result<Vec<u8>, JwtError> {
-    let bytes = value.to_bytes_be();
-    if bytes.len() > k {
-        return Err(JwtError::Signature);
-    }
-    let mut out = vec![0u8; k - bytes.len()];
-    out.extend_from_slice(&bytes);
-    Ok(out)
-}
-
-fn modulus_len(n: &BigUint) -> usize {
-    n.bits().div_ceil(8)
+fn sha256_digest_info(message: &[u8]) -> [u8; 51] {
+    let digest = Sha256::digest(message);
+    let mut info = [0u8; 51];
+    info[..19].copy_from_slice(&SHA256_DIGESTINFO_PREFIX);
+    info[19..].copy_from_slice(&digest);
+    info
 }
 
 fn rs256_sign(key: &RsaPrivateKey, message: &[u8]) -> Result<Vec<u8>, JwtError> {
-    let digest = Sha256::digest(message);
-    let k = modulus_len(key.n());
-    let em = emsa_pkcs1_sha256(&digest, k)?;
-    let m = BigUint::from_bytes_be(&em);
-    let s = m.modpow(key.d(), key.n());
-    i2osp(&s, k)
+    let info = sha256_digest_info(message);
+    let mut rng = rand_core::OsRng;
+    key.sign_with_rng(&mut rng, Pkcs1v15Sign::new_unprefixed(), &info)
+        .map_err(|_| JwtError::Signature)
 }
 
-fn rs256_verify(n: &BigUint, e: &BigUint, message: &[u8], sig: &[u8]) -> Result<(), JwtError> {
-    let k = modulus_len(n);
-    if sig.len() != k {
-        return Err(JwtError::Signature);
-    }
-    let s = BigUint::from_bytes_be(sig);
-    if &s >= n {
-        return Err(JwtError::Signature);
-    }
-    let m = s.modpow(e, n);
-    let em = i2osp(&m, k)?;
-    let digest = Sha256::digest(message);
-    let expected = emsa_pkcs1_sha256(&digest, k)?;
-    if em != expected {
-        return Err(JwtError::Signature);
-    }
-    Ok(())
+fn rs256_verify(key: &RsaPublicKey, message: &[u8], sig: &[u8]) -> Result<(), JwtError> {
+    let info = sha256_digest_info(message);
+    key.verify(Pkcs1v15Sign::new_unprefixed(), &info, sig)
+        .map_err(|_| JwtError::Signature)
 }
 
 pub fn b64url(bytes: &[u8]) -> String {
@@ -304,7 +266,13 @@ mod tests {
         let token = sign(
             &key.private,
             &key.kid,
-            &json!({"sub": sub.to_string(), "exp": exp, "scope": "openid"}),
+            &json!({
+                "iss": crate::ISSUER,
+                "aud": crate::CLIENT_ID,
+                "sub": sub.to_string(),
+                "exp": exp,
+                "scope": "openid",
+            }),
         )
         .expect("sign");
         let jwk = public_jwk(&key.kid, &key.private);
@@ -321,13 +289,47 @@ mod tests {
     }
 
     #[test]
+    fn wrong_issuer_or_audience_is_rejected() {
+        let key = generate_key().expect("key");
+        let jwk = public_jwk(&key.kid, &key.private);
+        let sub = Uuid::new_v4();
+        let exp = Utc::now().timestamp() + 60;
+        let bad_iss = sign(
+            &key.private,
+            &key.kid,
+            &json!({"iss": "https://other.example", "aud": crate::CLIENT_ID, "sub": sub.to_string(), "exp": exp}),
+        )
+        .expect("sign");
+        assert!(matches!(
+            verify_access(&bad_iss, std::slice::from_ref(&jwk)),
+            Err(JwtError::Claims)
+        ));
+        let bad_aud = sign(
+            &key.private,
+            &key.kid,
+            &json!({"iss": crate::ISSUER, "aud": "wrong-client", "sub": sub.to_string(), "exp": exp}),
+        )
+        .expect("sign");
+        assert!(matches!(
+            verify_access(&bad_aud, &[jwk]),
+            Err(JwtError::Claims)
+        ));
+    }
+
+    #[test]
     fn expired_token_is_rejected() {
         let key = generate_key().expect("key");
         let sub = Uuid::new_v4();
         let token = sign(
             &key.private,
             &key.kid,
-            &json!({"sub": sub.to_string(), "exp": Utc::now().timestamp() - 30, "scope": "openid"}),
+            &json!({
+                "iss": crate::ISSUER,
+                "aud": crate::CLIENT_ID,
+                "sub": sub.to_string(),
+                "exp": Utc::now().timestamp() - 30,
+                "scope": "openid",
+            }),
         )
         .expect("sign");
         let jwk = public_jwk(&key.kid, &key.private);

@@ -63,14 +63,32 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
 pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     use std::sync::atomic::Ordering::Relaxed;
     let body = format!(
-        "cortex_api_requests_total {}\n\
+        "# HELP cortex_api_requests_total Total HTTP requests handled.\n\
+         # TYPE cortex_api_requests_total counter\n\
+         cortex_api_requests_total {}\n\
+         # HELP cortex_api_throttled_total Total requests rejected by rate limits.\n\
+         # TYPE cortex_api_throttled_total counter\n\
          cortex_api_throttled_total {}\n\
+         # HELP cortex_api_inference_slots Configured concurrent inference slots.\n\
+         # TYPE cortex_api_inference_slots gauge\n\
          cortex_api_inference_slots {}\n\
+         # HELP cortex_api_inference_in_flight Currently executing inference requests.\n\
+         # TYPE cortex_api_inference_in_flight gauge\n\
          cortex_api_inference_in_flight {}\n\
+         # HELP cortex_api_inference_waiting Inference requests waiting for a slot.\n\
+         # TYPE cortex_api_inference_waiting gauge\n\
          cortex_api_inference_waiting {}\n\
+         # HELP cortex_api_inference_rejected_total Inference requests rejected due to full queue or wait timeout.\n\
+         # TYPE cortex_api_inference_rejected_total counter\n\
          cortex_api_inference_rejected_total {}\n\
+         # HELP cortex_api_loops_aborted_total Streams cut due to repetitive model output.\n\
+         # TYPE cortex_api_loops_aborted_total counter\n\
          cortex_api_loops_aborted_total {}\n\
+         # HELP cortex_api_llama_breaker_open Whether the llama-server circuit breaker is open (1) or closed (0).\n\
+         # TYPE cortex_api_llama_breaker_open gauge\n\
          cortex_api_llama_breaker_open {}\n\
+         # HELP cortex_api_search_breaker_open Whether the Brave Search circuit breaker is open (1) or closed (0).\n\
+         # TYPE cortex_api_search_breaker_open gauge\n\
          cortex_api_search_breaker_open {}\n",
         state.requests.load(Relaxed),
         state.throttled.load(Relaxed),
@@ -161,7 +179,7 @@ pub async fn models(State(state): State<AppState>, AuthUser(_user): AuthUser) ->
 }
 
 pub fn model_list(state: &AppState) -> serde_json::Value {
-    let model = json!({
+    let mut model = json!({
         "id": state.config.model_id,
         "model": state.config.model_id,
         "name": state.config.model_id,
@@ -175,6 +193,26 @@ pub fn model_list(state: &AppState) -> serde_json::Value {
             &state.config.reasoning_default,
         ),
     });
+    if let Some(pct) = state.config.auto_compact_threshold_percent {
+        model["auto_compact_threshold_percent"] = json!(pct);
+    }
+    if let Some(secs) = state.config.inference_idle_timeout_secs {
+        model["inference_idle_timeout_secs"] = json!(secs);
+    }
+    if let Some(threshold) = state.config.rate_limit_retry_threshold {
+        model["rate_limit_retry_threshold"] = json!(threshold);
+    }
+    if let Some(bytes) = state.config.max_request_bytes {
+        model["max_request_bytes"] = json!(bytes);
+    }
+    if let Some(label) = state
+        .config
+        .system_prompt_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        model["system_prompt_label"] = json!(label);
+    }
     json!({ "data": [model] })
 }
 

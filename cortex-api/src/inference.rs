@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::sync::atomic::Ordering;
 
 use axum::body::Body;
@@ -13,10 +14,22 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
-use tokio::sync::OwnedSemaphorePermit;
 
 use crate::AppState;
 use crate::auth::AuthUser;
+use crate::limits::SlotPermit;
+
+/// Upper bound on decompressed `Content-Encoding: zstd` request payloads (64 MiB) to guard
+/// against zip-bomb OOM on a 32 MiB compressed body limit.
+pub(crate) const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Compressed bodies above this size are decompressed on Tokio's blocking pool.
+const BLOCKING_ZSTD_THRESHOLD: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeError {
+    Invalid,
+    TooLarge,
+}
 
 const CONTENT_INDEX_EVENTS: &[&str] = &[
     "response.content_part.added",
@@ -84,8 +97,17 @@ pub async fn tokenize_text(
             "inference upstream is not configured",
         );
     };
-    let Ok(bytes) = decode_body(&headers, body) else {
-        return error_response(StatusCode::BAD_REQUEST, "request body could not be decoded");
+    let bytes = match decode_body_async(&headers, body).await {
+        Ok(bytes) => bytes,
+        Err(DecodeError::TooLarge) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decompressed request body exceeds limit",
+            );
+        }
+        Err(DecodeError::Invalid) => {
+            return error_response(StatusCode::BAD_REQUEST, "request body could not be decoded");
+        }
     };
     let Some(text) = serde_json::from_slice::<Value>(&bytes)
         .ok()
@@ -161,9 +183,15 @@ pub async fn embeddings(
             "embedding upstream is not configured",
         );
     };
-    let bytes = match decode_body(&headers, body) {
+    let bytes = match decode_body_async(&headers, body).await {
         Ok(bytes) => bytes,
-        Err(()) => {
+        Err(DecodeError::TooLarge) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decompressed request body exceeds limit",
+            );
+        }
+        Err(DecodeError::Invalid) => {
             tracing::warn!(
                 encoding = ?headers.get(CONTENT_ENCODING),
                 "request body could not be decoded"
@@ -186,17 +214,18 @@ pub async fn embeddings(
     if let Err(retry) = state.embed_breaker.check() {
         return unavailable(retry);
     }
-    // A separate embeddings server has its own slots; only a shared one queues behind generation.
-    let _permit = if state.config.embed_url.is_some() {
-        None
+    // A separate embeddings server has its own slots and uses the pooled HTTP client; a shared
+    // generation server queues behind generation slots and uses the unpooled llama client.
+    let (_permit, http) = if state.config.embed_url.is_some() {
+        (None, &state.http_pooled)
     } else {
         match acquire_slot(&state).await {
-            Ok(permit) => Some(permit),
+            Ok(permit) => (Some(permit), &state.http),
             Err(response) => return response,
         }
     };
     let url = format!("{}/v1/embeddings", origin.trim_end_matches('/'));
-    let mut request = state.http.post(url).json(&payload);
+    let mut request = http.post(url).json(&payload);
     if let Some(key) = state
         .config
         .llama_api_key
@@ -408,9 +437,15 @@ async fn forward(
             "inference upstream is not configured",
         );
     };
-    let bytes = match decode_body(&headers, body) {
+    let bytes = match decode_body_async(&headers, body).await {
         Ok(bytes) => bytes,
-        Err(()) => {
+        Err(DecodeError::TooLarge) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decompressed request body exceeds limit",
+            );
+        }
+        Err(DecodeError::Invalid) => {
             tracing::warn!(
                 encoding = ?headers.get(CONTENT_ENCODING),
                 "request body could not be decoded"
@@ -450,7 +485,12 @@ async fn forward(
     if path.ends_with("/chat/completions") {
         force_named_tool(&mut payload);
     }
-    crate::reasoning::translate(path, &mut payload, state.config.reasoning_budgets.as_ref());
+    crate::reasoning::translate_with_mode(
+        path,
+        &mut payload,
+        state.config.reasoning_budgets.as_ref(),
+        state.config.reasoning_mode,
+    );
     let stream = payload
         .get("stream")
         .and_then(|value| value.as_bool())
@@ -545,17 +585,55 @@ async fn forward(
     )
 }
 
-pub(crate) fn decode_body(headers: &HeaderMap, body: Bytes) -> Result<Vec<u8>, ()> {
+#[cfg(test)]
+pub(crate) fn decode_body(headers: &HeaderMap, body: Bytes) -> Result<Vec<u8>, DecodeError> {
     let encoding = headers
         .get(CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok());
     if encoding == Some("zstd") {
-        zstd::stream::decode_all(body.as_ref()).map_err(|_| ())
+        decode_zstd_capped(body.as_ref(), MAX_DECOMPRESSED_BYTES)
     } else if encoding.is_some() {
-        Err(())
+        Err(DecodeError::Invalid)
     } else {
         Ok(body.to_vec())
     }
+}
+
+pub(crate) async fn decode_body_async(
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Vec<u8>, DecodeError> {
+    let encoding = headers
+        .get(CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok());
+    if encoding == Some("zstd") {
+        if body.len() > BLOCKING_ZSTD_THRESHOLD {
+            tokio::task::spawn_blocking(move || {
+                decode_zstd_capped(body.as_ref(), MAX_DECOMPRESSED_BYTES)
+            })
+            .await
+            .map_err(|_| DecodeError::Invalid)?
+        } else {
+            decode_zstd_capped(body.as_ref(), MAX_DECOMPRESSED_BYTES)
+        }
+    } else if encoding.is_some() {
+        Err(DecodeError::Invalid)
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+fn decode_zstd_capped(input: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
+    let decoder = zstd::stream::read::Decoder::new(input).map_err(|_| DecodeError::Invalid)?;
+    let mut out = Vec::new();
+    let mut reader = decoder.take((limit as u64).saturating_add(1));
+    reader
+        .read_to_end(&mut out)
+        .map_err(|_| DecodeError::Invalid)?;
+    if out.len() > limit {
+        return Err(DecodeError::TooLarge);
+    }
+    Ok(out)
 }
 
 fn passthrough(
@@ -695,7 +773,7 @@ pub(crate) async fn admit(state: &AppState, user: uuid::Uuid) -> Result<(), Resp
     }
 }
 
-pub(crate) async fn acquire_slot(state: &AppState) -> Result<OwnedSemaphorePermit, Response> {
+pub(crate) async fn acquire_slot(state: &AppState) -> Result<SlotPermit, Response> {
     state.slots.acquire().await.map_err(|_| busy_response())
 }
 
@@ -719,14 +797,13 @@ fn busy_response() -> Response {
 
 fn rewrite_stream(
     incoming: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
-    permit: OwnedSemaphorePermit,
+    permit: SlotPermit,
     loops_aborted: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
     futures_util::stream::unfold(
         StreamState {
             incoming: Box::pin(incoming),
-            fixer: SseFix::default(),
-            guard: LoopGuard::default(),
+            processor: SseProcessor::default(),
             loops_aborted,
             finished: false,
             _permit: permit,
@@ -737,8 +814,13 @@ fn rewrite_stream(
             }
             loop {
                 match state.incoming.next().await {
-                    Some(Ok(bytes)) => {
-                        if state.guard.feed(&bytes) {
+                    Some(Ok(bytes)) => match state.processor.push(&bytes) {
+                        Ok(out) => {
+                            if !out.is_empty() {
+                                return Some((Ok(Bytes::from(out)), state));
+                            }
+                        }
+                        Err(LoopDetected) => {
                             // Dropping the upstream frees the slot; the client sees a broken
                             // stream, which it retries with a fresh sample.
                             state.finished = true;
@@ -749,22 +831,25 @@ fn rewrite_stream(
                                 state,
                             ));
                         }
-                        let out = state.fixer.push(&bytes);
-                        if !out.is_empty() {
-                            return Some((Ok(Bytes::from(out)), state));
-                        }
-                    }
+                    },
                     Some(Err(_)) => {
                         state.finished = true;
                         return Some((Err(std::io::Error::other("upstream stream failed")), state));
                     }
                     None => {
                         state.finished = true;
-                        let tail = state.fixer.finish();
-                        if tail.is_empty() {
-                            return None;
+                        match state.processor.finish() {
+                            Ok(tail) if tail.is_empty() => return None,
+                            Ok(tail) => return Some((Ok(Bytes::from(tail)), state)),
+                            Err(LoopDetected) => {
+                                state.loops_aborted.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!("model output is repeating itself; stream cut");
+                                return Some((
+                                    Err(std::io::Error::other("generation was repeating itself")),
+                                    state,
+                                ));
+                            }
                         }
-                        return Some((Ok(Bytes::from(tail)), state));
                     }
                 }
             }
@@ -775,11 +860,80 @@ fn rewrite_stream(
 struct StreamState {
     incoming:
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    fixer: SseFix,
-    guard: LoopGuard,
+    processor: SseProcessor,
     loops_aborted: std::sync::Arc<std::sync::atomic::AtomicU64>,
     finished: bool,
-    _permit: OwnedSemaphorePermit,
+    _permit: SlotPermit,
+}
+
+struct LoopDetected;
+
+/// Single-pass SSE line processor: splits incoming bytes into lines, parses each `data:` JSON
+/// payload once, feeds answer/reasoning deltas into [`LoopGuard`], normalizes the payload in place,
+/// and serializes the rewritten SSE frame.
+#[derive(Default)]
+struct SseProcessor {
+    pending: Vec<u8>,
+    guard: LoopGuard,
+}
+
+impl SseProcessor {
+    fn push(&mut self, input: &[u8]) -> Result<Vec<u8>, LoopDetected> {
+        self.pending.extend_from_slice(input);
+        let mut out = Vec::new();
+        while let Some(pos) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=pos).collect();
+            self.process_line(&line, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Result<Vec<u8>, LoopDetected> {
+        if self.pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let line = std::mem::take(&mut self.pending);
+        let mut out = Vec::new();
+        self.process_line(&line, &mut out)?;
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        Ok(out)
+    }
+
+    fn process_line(&mut self, line: &[u8], out: &mut Vec<u8>) -> Result<(), LoopDetected> {
+        let trimmed = trim_ascii_end(line);
+        let Some(data) = trimmed.strip_prefix(b"data:") else {
+            out.extend_from_slice(line);
+            return Ok(());
+        };
+        let data = trim_ascii_start(data);
+        if data == b"[DONE]" {
+            out.extend_from_slice(line);
+            return Ok(());
+        }
+        let Ok(mut value) = serde_json::from_slice::<Value>(data) else {
+            out.extend_from_slice(line);
+            return Ok(());
+        };
+        if let Some(delta) = visible_delta_from_value(&value)
+            && self.guard.feed_text(delta)
+        {
+            return Err(LoopDetected);
+        }
+        normalize_payload(&mut value);
+        match serde_json::to_vec(&value) {
+            Ok(rewritten) => {
+                out.extend_from_slice(b"data: ");
+                out.extend_from_slice(&rewritten);
+                if line.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+            }
+            Err(_) => out.extend_from_slice(line),
+        }
+        Ok(())
+    }
 }
 
 /// Watches the text a model streams (answer and reasoning, never tool-call arguments) for
@@ -787,29 +941,22 @@ struct StreamState {
 /// short pieces. Normal prose and code score near 1.0 distinct pieces; a loop scores near 0.
 #[derive(Default)]
 struct LoopGuard {
-    lines: Vec<u8>,
     text: Vec<u8>,
     unchecked: usize,
+    seen: std::collections::HashSet<u64>,
 }
 
 impl LoopGuard {
     const WINDOW: usize = 8192;
     const EVERY: usize = 1024;
     const PIECE: usize = 48;
-    const STRIDE: usize = 1;
+    const STRIDE: usize = 8;
     /// Fewer than this share of the sampled pieces being distinct counts as a loop.
     const DISTINCT_BELOW: f64 = 0.10;
 
-    /// Feed raw SSE bytes; true when the model is looping.
-    fn feed(&mut self, bytes: &[u8]) -> bool {
-        self.lines.extend_from_slice(bytes);
-        while let Some(pos) = self.lines.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.lines.drain(..=pos).collect();
-            if let Some(delta) = visible_delta(&line) {
-                self.text.extend_from_slice(delta.as_bytes());
-                self.unchecked += delta.len();
-            }
-        }
+    fn feed_text(&mut self, delta: &str) -> bool {
+        self.text.extend_from_slice(delta.as_bytes());
+        self.unchecked += delta.len();
         if self.text.len() > Self::WINDOW {
             let excess = self.text.len() - Self::WINDOW;
             self.text.drain(..excess);
@@ -818,7 +965,7 @@ impl LoopGuard {
             return false;
         }
         self.unchecked = 0;
-        let mut seen = std::collections::HashSet::new();
+        self.seen.clear();
         let mut total = 0usize;
         let mut at = 0;
         while at + Self::PIECE <= self.text.len() {
@@ -826,24 +973,31 @@ impl LoopGuard {
             for byte in &self.text[at..at + Self::PIECE] {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
             }
-            seen.insert(hash);
+            self.seen.insert(hash);
             total += 1;
             at += Self::STRIDE;
         }
-        (seen.len() as f64) < Self::DISTINCT_BELOW * total as f64
+        (self.seen.len() as f64) < Self::DISTINCT_BELOW * total as f64
+    }
+
+    #[cfg(test)]
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if let Some(data) = trim_ascii_end(line).strip_prefix(b"data:")
+                && let Ok(value) = serde_json::from_slice::<Value>(trim_ascii_start(data))
+                && let Some(delta) = visible_delta_from_value(&value)
+                && self.feed_text(delta)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
-/// The answer or reasoning text carried by one SSE line, whichever protocol it is in.
-fn visible_delta(line: &[u8]) -> Option<String> {
-    let data = trim_ascii_start(trim_ascii_end(line).strip_prefix(b"data:")?);
-    let value: Value = serde_json::from_slice(data).ok()?;
-    let text = |pointer: &str| {
-        value
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
+/// The answer or reasoning text carried by one parsed SSE event, whichever protocol it is in.
+fn visible_delta_from_value(value: &Value) -> Option<&str> {
+    let text = |pointer: &str| value.pointer(pointer).and_then(Value::as_str);
     if value.get("choices").is_some() {
         return text("/choices/0/delta/content")
             .or_else(|| text("/choices/0/delta/reasoning_content"));
@@ -858,55 +1012,6 @@ fn visible_delta(line: &[u8]) -> Option<String> {
         "content_block_delta" => text("/delta/text").or_else(|| text("/delta/thinking")),
         _ => None,
     }
-}
-
-#[derive(Default)]
-struct SseFix {
-    pending: Vec<u8>,
-}
-
-impl SseFix {
-    fn push(&mut self, input: &[u8]) -> Vec<u8> {
-        self.pending.extend_from_slice(input);
-        let mut out = Vec::new();
-        while let Some(pos) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=pos).collect();
-            out.extend(rewrite_sse_line(&line));
-        }
-        out
-    }
-
-    fn finish(&mut self) -> Vec<u8> {
-        if self.pending.is_empty() {
-            return Vec::new();
-        }
-        let line = std::mem::take(&mut self.pending);
-        let mut out = rewrite_sse_line(&line);
-        if !out.ends_with(b"\n") {
-            out.push(b'\n');
-        }
-        out
-    }
-}
-
-fn rewrite_sse_line(line: &[u8]) -> Vec<u8> {
-    let trimmed = trim_ascii_end(line);
-    let Some(data) = trimmed.strip_prefix(b"data:") else {
-        return line.to_vec();
-    };
-    let data = trim_ascii_start(data);
-    if data == b"[DONE]" {
-        return line.to_vec();
-    }
-    let Some(rewritten) = rewrite_json_bytes(data) else {
-        return line.to_vec();
-    };
-    let mut out = b"data: ".to_vec();
-    out.extend(rewritten);
-    if line.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    out
 }
 
 fn rewrite_json_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1074,8 +1179,8 @@ mod tests {
 
     #[test]
     fn sse_done_line_is_unchanged() {
-        let mut fixer = SseFix::default();
-        let out = fixer.push(b"data: [DONE]\n");
+        let mut processor = SseProcessor::default();
+        let out = processor.push(b"data: [DONE]\n").ok().expect("done");
         assert_eq!(out, b"data: [DONE]\n");
     }
 
@@ -1204,5 +1309,25 @@ mod tests {
             json!({"input": [{"type": "message", "role": "developer", "content": "x"}]});
         demote_late_system(&mut plain);
         assert_eq!(plain["input"][0]["role"], "developer");
+    }
+
+    #[test]
+    fn zstd_decode_rejects_payloads_above_cap() {
+        let data = vec![b'a'; 4096];
+        let compressed = zstd::stream::encode_all(&data[..], 3).expect("compress");
+        assert_eq!(
+            decode_zstd_capped(&compressed, 4096).expect("at limit"),
+            data
+        );
+        assert_eq!(
+            decode_zstd_capped(&compressed, 1024),
+            Err(DecodeError::TooLarge)
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, "zstd".parse().expect("header"));
+        assert_eq!(
+            decode_body(&headers, Bytes::from(compressed)).expect("decode"),
+            data
+        );
     }
 }

@@ -28,6 +28,7 @@ impl Session {
         config.login_limit = 30;
         config.lock_after = 3;
         config.lock_secs = 900;
+        config.dist_dir = std::env::temp_dir().join("cortex-contract-empty-dist");
         let running = cortex_api::serve(config).await.expect("serve");
         let base = format!("http://{}", running.addr);
         Self {
@@ -840,7 +841,16 @@ async fn assert_signed(session: &Session, token: &str, nonce: &str) {
         .json()
         .await
         .expect("jwks json");
-    let key = &jwks["keys"][0];
+    let header_b64 = token.split('.').next().expect("jwt header");
+    let header: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header_b64).expect("b64")).expect("header");
+    let kid = header["kid"].as_str().expect("kid");
+    let key = jwks["keys"]
+        .as_array()
+        .expect("keys")
+        .iter()
+        .find(|entry| entry["kid"].as_str() == Some(kid))
+        .expect("matching jwk");
     let payload = cortex_api::jwt::verify_with_jwk(
         token,
         key["n"].as_str().expect("n"),

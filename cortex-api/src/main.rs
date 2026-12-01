@@ -85,6 +85,32 @@ struct Args {
     /// The level the harness selects unless the user picks another; must be among the budgets.
     #[arg(long, env = "CORTEX_API_REASONING_DEFAULT", default_value = "medium")]
     reasoning_default: String,
+    /// Reasoning translation mode: `budget` (Qwen3.5) or `native` (Qwen3.8 template effort + budget).
+    #[arg(
+        long,
+        env = "CORTEX_API_REASONING_MODE",
+        default_value = "budget",
+        value_parser = ["budget", "native"]
+    )]
+    reasoning_mode: String,
+    /// Auto-compaction threshold percentage (1-99) advertised in `/v1/models`.
+    #[arg(long, env = "CORTEX_API_AUTO_COMPACT_PERCENT")]
+    auto_compact_percent: Option<u8>,
+    /// Inference stream idle timeout in seconds advertised in `/v1/models`.
+    #[arg(long, env = "CORTEX_API_IDLE_TIMEOUT_SECS")]
+    idle_timeout_secs: Option<u64>,
+    /// Consecutive 429 threshold before the harness stops retrying, advertised in `/v1/models`.
+    #[arg(long, env = "CORTEX_API_RATE_LIMIT_RETRY_THRESHOLD")]
+    rate_limit_retry_threshold: Option<u32>,
+    /// Maximum inference request body bytes advertised in `/v1/models`.
+    #[arg(long, env = "CORTEX_API_MAX_REQUEST_BYTES")]
+    max_request_bytes: Option<u64>,
+    /// Optional model label for the harness system prompt, advertised in `/v1/models`.
+    #[arg(long, env = "CORTEX_API_SYSTEM_PROMPT_LABEL")]
+    system_prompt_label: Option<String>,
+    /// Mark browser session cookies `Secure` (default true for HTTPS production behind Caddy).
+    #[arg(long, env = "CORTEX_API_SECURE_COOKIES", default_value_t = true, action = clap::ArgAction::Set)]
+    secure_cookies: bool,
 }
 
 /// SIGINT from a terminal, SIGTERM from the service manager.
@@ -142,10 +168,17 @@ async fn main() -> anyhow::Result<()> {
     config.daily_search_quota = args.daily_search_quota;
     config.telemetry_retention_days = args.telemetry_retention_days;
     config.drain_secs = args.drain_secs;
+    let reasoning_mode = cortex_api::ReasoningMode::parse(&args.reasoning_mode)
+        .map_err(|err| anyhow::anyhow!(err))?;
+    config.reasoning_mode = reasoning_mode;
     config.reasoning_budgets = Some(match args.reasoning_budgets.as_deref() {
         Some(spec) if !spec.trim().is_empty() => {
-            let budgets = cortex_api::ReasoningBudgets::parse(spec, &args.reasoning_default)
-                .map_err(|err| anyhow::anyhow!(err))?;
+            let budgets = cortex_api::ReasoningBudgets::parse_with_mode(
+                spec,
+                &args.reasoning_default,
+                reasoning_mode,
+            )
+            .map_err(|err| anyhow::anyhow!(err))?;
             if !budgets.covers_menu() {
                 return Err(anyhow::anyhow!(
                     "CORTEX_API_REASONING_BUDGETS must list every menu level: none, minimal, low, medium, high, xhigh, max"
@@ -153,9 +186,24 @@ async fn main() -> anyhow::Result<()> {
             }
             budgets
         }
-        _ => cortex_api::ReasoningBudgets::builtin(),
+        _ => cortex_api::ReasoningBudgets::builtin_for(reasoning_mode),
     });
     config.reasoning_default = args.reasoning_default;
+    if let Some(pct) = args.auto_compact_percent {
+        if !(1..=99).contains(&pct) {
+            return Err(anyhow::anyhow!(
+                "CORTEX_API_AUTO_COMPACT_PERCENT must be between 1 and 99"
+            ));
+        }
+        config.auto_compact_threshold_percent = Some(pct);
+    }
+    config.inference_idle_timeout_secs = args.idle_timeout_secs;
+    config.rate_limit_retry_threshold = args.rate_limit_retry_threshold;
+    config.max_request_bytes = args.max_request_bytes;
+    config.system_prompt_label = args
+        .system_prompt_label
+        .filter(|label| !label.trim().is_empty());
+    config.secure_cookies = args.secure_cookies;
     config.props_wait_tries = 90;
     let drain = std::time::Duration::from_secs(config.drain_secs);
     let running = cortex_api::serve(config).await?;

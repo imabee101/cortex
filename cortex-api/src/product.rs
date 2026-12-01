@@ -239,9 +239,12 @@ pub async fn save_session(
     if body.len() > 8 * 1024 * 1024 {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
-    let bytes = match inference::decode_body(&headers, body) {
+    let bytes = match inference::decode_body_async(&headers, body).await {
         Ok(bytes) => bytes,
-        Err(()) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(inference::DecodeError::TooLarge) => {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        Err(inference::DecodeError::Invalid) => return StatusCode::BAD_REQUEST.into_response(),
     };
     let Ok(parsed) = serde_json::from_slice::<SaveBody>(&bytes) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1157,9 +1160,12 @@ pub async fn storage_batch_upload_json(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let bytes = match inference::decode_body(&headers, body) {
+    let bytes = match inference::decode_body_async(&headers, body).await {
         Ok(bytes) => bytes,
-        Err(()) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(inference::DecodeError::TooLarge) => {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        Err(inference::DecodeError::Invalid) => return StatusCode::BAD_REQUEST.into_response(),
     };
     let Ok(request) = serde_json::from_slice::<BatchUploadRequest>(&bytes) else {
         return StatusCode::BAD_REQUEST.into_response();

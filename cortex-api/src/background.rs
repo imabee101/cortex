@@ -46,6 +46,9 @@ pub fn spawn(state: AppState) {
                     .slot_context
                     .store(props.n_ctx, Ordering::Relaxed);
                 props_state.vision.store(props.vision, Ordering::Relaxed);
+                if props_state.config.parallel == 0 {
+                    props_state.slots.resize(props.total_slots);
+                }
             }
         }
     });

@@ -144,7 +144,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: runner
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -173,6 +173,11 @@ jobs:
           for db in cortex_api_infer cortex_api_phase4; do psql postgres://127.0.0.1/cortex_api_test -c "CREATE DATABASE $db"; done
           cargo llvm-cov nextest -p cortex-api --locked --lcov --output-path lcov.info
           cargo test -p cortex-api --doc --locked
+      - name: cache e2e assets
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/e2e-cache
+          key: e2e-b11371-2.11.4-bd258782e35f7f45
       - name: end to end with the published client
         # The released client signs in with an API key at https://llm.imabee.com over TLS and completes
         # inference through this cortex-api, Caddy with the production edge config and a real model on CPU.
@@ -189,8 +194,18 @@ jobs:
         run: |
           set -euo pipefail
           cargo build -p cortex-api --locked
-          T=$RUNNER_TEMP/e2e; mkdir -p "$T"; cd "$T"
-          fetch() { curl -fsSL --retry 3 -o "$2" "$1"; echo "$3  $2" | sha256sum -c --quiet -; }
+          C=$RUNNER_TEMP/e2e-cache; T=$RUNNER_TEMP/e2e; mkdir -p "$C" "$T"; cd "$T"
+          fetch() {
+            local dst="$C/$2"
+            if [ -f "$dst" ] && echo "$3  $dst" | sha256sum -c --quiet - 2>/dev/null; then
+              ln -sf "$dst" "$2"
+              return 0
+            fi
+            curl -fsSL --retry 3 -o "$dst.part" "$1"
+            echo "$3  $dst.part" | sha256sum -c --quiet -
+            mv -f "$dst.part" "$dst"
+            ln -sf "$dst" "$2"
+          }
           fetch "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz" llama.tar.gz "$LLAMA_SHA"
           fetch "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_amd64.tar.gz" caddy.tar.gz "$CADDY_SHA"
           fetch "$MODEL_URL" model.gguf "$MODEL_SHA"
@@ -328,7 +343,7 @@ jobs:
           [ -z "$PORTABLE" ] || export RUSTFLAGS="$PORTABLE"
           build=(build); [ "$XWIN" = true ] && build=(xwin build)
           cargo "${build[@]}" --profile release-dist --locked --target "$TARGET" -p cortex-pager-bin --features release-dist
-          if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then cargo build --release --locked --target "$TARGET" -p cortex-api; fi
+          if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then cargo build --profile x-prod --locked --target "$TARGET" -p cortex-api; fi
       - name: package
         env:
           TARGET: ${{ matrix.target }}
@@ -343,7 +358,7 @@ jobs:
           # Native legs prove the stamp; the Windows exe is cross-built and has no runner to execute it.
           [ -n "$EXE" ] || "./$bin" --version | grep -q "^cortex $CORTEX_VERSION ($(git rev-parse --short=12 HEAD))"
           zstd -19 -q -T0 -k "$bin"
-          [ "$TARGET" != x86_64-unknown-linux-gnu ] || install -m 0755 "target/$TARGET/release/cortex-api" "out/cortex-api-$BUILD_ID-linux-x86_64"
+          [ "$TARGET" != x86_64-unknown-linux-gnu ] || install -m 0755 "target/$TARGET/x-prod/cortex-api" "out/cortex-api-$BUILD_ID-linux-x86_64"
           (cd out && for f in *; do shasum -a 256 "$f" > "$f.sha256"; done)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -462,12 +477,12 @@ jobs:
           set -euo pipefail
           printf 'PREV_REL=%s\nPREV_VER=%s\n' \
             "$(readlink -f /opt/cortex/current)" "$(tr -d '[:space:]' < "$DIST/stable" 2>/dev/null || true)" > "$RUNNER_TEMP/prev.env"
-          rel=/opt/cortex/releases/$(date -u +%Y%m%dT%H%M%SZ)
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          rel=/opt/cortex/releases/$stamp
           install -d "$rel"
           install -m 0755 "$RUNNER_TEMP/art/cortex-api-$BUILD-linux-x86_64" "$rel/cortex-api"
           touch "$RUNNER_TEMP/api-switched"
-          sudo -n /usr/bin/ln -sfn "$rel" /opt/cortex/current
-          sudo -n /usr/bin/systemctl restart cortex-api.service
+          sudo -n /opt/cortex/deploy/switch-release.sh "$stamp"
           for _ in $(seq 150); do curl -sf -m 2 http://127.0.0.1:8787/readyz > /dev/null && exit 0; sleep 2; done
           echo "cortex-api did not become ready" >&2
           exit 1
@@ -536,8 +551,7 @@ jobs:
             rm -f "$DIST/stable"
           fi
           if [ -f "$RUNNER_TEMP/api-switched" ] && [ -d "$PREV_REL" ]; then
-            sudo -n /usr/bin/ln -sfn "$PREV_REL" /opt/cortex/current
-            sudo -n /usr/bin/systemctl restart cortex-api.service
+            sudo -n /opt/cortex/deploy/switch-release.sh "$(basename "$PREV_REL")"
           fi
           echo "rolled back to ${PREV_VER:-the configured version}" >&2
 
@@ -597,9 +611,9 @@ jobs:
       - name: build
         run: |
           set -euo pipefail
-          cargo build --release --locked --target x86_64-unknown-linux-gnu -p cortex-api
+          cargo build --profile x-prod --locked --target x86_64-unknown-linux-gnu -p cortex-api
           mkdir out
-          install -m 0755 target/x86_64-unknown-linux-gnu/release/cortex-api out/cortex-api
+          install -m 0755 target/x86_64-unknown-linux-gnu/x-prod/cortex-api out/cortex-api
           (cd out && sha256sum cortex-api > cortex-api.sha256)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -628,14 +642,26 @@ jobs:
           A=$RUNNER_TEMP/api
           (cd "$A" && sha256sum -c cortex-api.sha256)
           printf 'PREV_REL=%s\n' "$(readlink -f /opt/cortex/current)" > "$RUNNER_TEMP/prev.env"
-          rel=/opt/cortex/releases/$(date -u +%Y%m%dT%H%M%SZ)
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          rel=/opt/cortex/releases/$stamp
           install -d "$rel"
           install -m 0755 "$A/cortex-api" "$rel/cortex-api"
           touch "$RUNNER_TEMP/api-switched"
-          sudo -n /usr/bin/ln -sfn "$rel" /opt/cortex/current
-          sudo -n /usr/bin/systemctl restart cortex-api.service
-          for _ in $(seq 150); do curl -sf -m 2 http://127.0.0.1:8787/readyz > /dev/null && break; sleep 2; done
+          sudo -n /opt/cortex/deploy/switch-release.sh "$stamp"
+          ready=false
+          for _ in $(seq 150); do
+            if curl -sf -m 2 http://127.0.0.1:8787/readyz > /dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          [ "$ready" = true ] || { echo "cortex-api did not become ready" >&2; exit 1; }
           curl -sf -m 15 https://llm.imabee.com/readyz > /dev/null
+      - name: prune old releases
+        run: |
+          set -euo pipefail
+          find /opt/cortex/releases -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
       - name: roll back
         if: failure()
         run: |
@@ -644,8 +670,7 @@ jobs:
           PREV_REL=""
           . "$RUNNER_TEMP/prev.env"
           [ -d "$PREV_REL" ] || exit 0
-          sudo -n /usr/bin/ln -sfn "$PREV_REL" /opt/cortex/current
-          sudo -n /usr/bin/systemctl restart cortex-api.service
+          sudo -n /opt/cortex/deploy/switch-release.sh "$(basename "$PREV_REL")"
           echo "rolled back to $PREV_REL" >&2
 
   # Single required status check for branch protection and auto-merge.

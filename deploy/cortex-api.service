@@ -8,11 +8,15 @@ User=imma
 # Holds CORTEX_API_BRAVE_TOKEN only; root:imma 0640, provisioned at deploy.
 EnvironmentFile=-/etc/cortex/cortex-api.env
 Environment=CORTEX_API_DATABASE_URL=postgres://127.0.0.1/cortex
-Environment=CORTEX_API_RELEASE_VERSION=1.0.45
 # The model id is the alias the pinned llama profile serves.
-Environment=CORTEX_API_MODEL=Qwen3.5-9B-Uncensored
+Environment=CORTEX_API_MODEL=Qwen3.8-27B-Uncensored
+Environment=CORTEX_API_REASONING_MODE=native
+Environment=CORTEX_API_REASONING_BUDGETS=none=0,minimal=1024,low=2048,medium=6144,high=12288,xhigh=16384,max=24576
+# Keep compaction headroom for a 64K-98K window and align the client's fatal idle timeout with the queue wait.
+Environment=CORTEX_API_AUTO_COMPACT_PERCENT=75 CORTEX_API_IDLE_TIMEOUT_SECS=540
+Environment=CORTEX_API_RATE_LIMIT_RETRY_THRESHOLD=5 CORTEX_API_MAX_REQUEST_BYTES=33554432
 # One llama slot serves everyone, so requests queue instead of failing: the harness gives up
-# after two consecutive 429s. The wait stays under the edge's 10 minute limit.
+# after consecutive 429s. The wait stays under the edge's 10 minute limit.
 Environment=CORTEX_API_QUEUE_MAX=256 CORTEX_API_QUEUE_WAIT_SECS=540
 Environment=CORTEX_API_INFERENCE_PER_MIN=6000 CORTEX_API_IP_RATE_PER_MIN=6000 CORTEX_API_USER_RATE_PER_MIN=6000
 Environment=CORTEX_API_DAILY_INFERENCE_QUOTA=1000000 CORTEX_API_DAILY_SEARCH_QUOTA=20000

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -13,11 +14,24 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::user_from_headers;
+use crate::db::Db;
 
-pub fn spawn_listener(database_url: String, relay: tokio::sync::broadcast::Sender<i64>) {
+/// One published relay frame fetched once in the listener and fanned out in-memory so connected
+/// WebSockets do not issue O(connections) Postgres queries per event.
+pub struct RelayEvent {
+    pub room: String,
+    pub sender: String,
+    pub body: String,
+}
+
+pub fn spawn_listener(
+    database_url: String,
+    db: Db,
+    relay: tokio::sync::broadcast::Sender<Arc<RelayEvent>>,
+) {
     tokio::spawn(async move {
         loop {
-            if listen_once(&database_url, &relay).await.is_err() {
+            if listen_once(&database_url, &db, &relay).await.is_err() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -26,7 +40,8 @@ pub fn spawn_listener(database_url: String, relay: tokio::sync::broadcast::Sende
 
 async fn listen_once(
     database_url: &str,
-    relay: &tokio::sync::broadcast::Sender<i64>,
+    db: &Db,
+    relay: &tokio::sync::broadcast::Sender<Arc<RelayEvent>>,
 ) -> Result<(), ()> {
     let (client, mut connection) = tokio_postgres::connect(database_url, NoTls)
         .await
@@ -48,11 +63,29 @@ async fn listen_once(
     });
     client.batch_execute("LISTEN relay").await.map_err(|_| ())?;
     while let Some(payload) = rx.recv().await {
-        if let Ok(id) = payload.parse::<i64>() {
-            let _ = relay.send(id);
+        if let Ok(id) = payload.parse::<i64>()
+            && let Some(event) = fetch_event(db, id).await
+        {
+            let _ = relay.send(Arc::new(event));
         }
     }
     Err(())
+}
+
+async fn fetch_event(db: &Db, id: i64) -> Option<RelayEvent> {
+    let client = db.conn().await.ok()?;
+    let row = client
+        .query_opt(
+            "SELECT room, sender, body FROM relay_events WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .ok()??;
+    Some(RelayEvent {
+        room: row.get(0),
+        sender: row.get(1),
+        body: row.get(2),
+    })
 }
 
 pub async fn code_agent(
@@ -129,9 +162,10 @@ async fn code_socket(state: AppState, user: Uuid, mut socket: WebSocket) {
             }
             event = events.recv() => {
                 match event {
-                    Ok(id) => {
-                        if let Some(frame) = frame_for(&state, id, room.as_deref(), &sender).await
-                            && socket.send(Message::text(frame)).await.is_err()
+                    Ok(event) => {
+                        if room.as_deref() == Some(event.room.as_str())
+                            && event.sender != sender
+                            && socket.send(Message::text(event.body.clone())).await.is_err()
                         {
                             break;
                         }
@@ -185,10 +219,11 @@ async fn gateway_socket(state: AppState, user: Uuid, mut socket: WebSocket) {
             }
             event = events.recv() => {
                 match event {
-                    Ok(id) => {
+                    Ok(event) => {
                         if greeted
-                            && let Some(frame) = frame_for(&state, id, Some(&room), &sender).await
-                            && socket.send(Message::text(frame)).await.is_err()
+                            && event.room == room
+                            && event.sender != sender
+                            && socket.send(Message::text(event.body.clone())).await.is_err()
                         {
                             break;
                         }
@@ -256,22 +291,4 @@ async fn publish(state: &AppState, room: &str, sender: &str, body: &str) -> Resu
             tracing::error!(sqlstate = ?err.code(), "relay notify failed");
         })?;
     Ok(())
-}
-
-async fn frame_for(state: &AppState, id: i64, room: Option<&str>, sender: &str) -> Option<String> {
-    let room = room?;
-    let client = state.db.conn().await.ok()?;
-    let row = client
-        .query_opt(
-            "SELECT room, sender, body FROM relay_events WHERE id = $1",
-            &[&id],
-        )
-        .await
-        .ok()??;
-    let event_room: String = row.get(0);
-    let event_sender: String = row.get(1);
-    if event_room != room || event_sender == sender {
-        return None;
-    }
-    Some(row.get(2))
 }

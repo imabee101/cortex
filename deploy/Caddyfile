@@ -12,7 +12,7 @@
 }
 
 https://llm.imabee.com {
-	bind 2804:4bd0:3b1:f200::7
+	bind {$CORTEX_EDGE_IPV4} tcp6/[::]
 	tls /etc/llm/tls/fullchain.pem /etc/llm/tls/key.pem
 	header {
 		Strict-Transport-Security "max-age=31536000"
