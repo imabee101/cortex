@@ -57,7 +57,7 @@ pids+=($!)
 wait_for "http://127.0.0.1:$llama_port/health" 300
 
 mkdir -p "$E2E_DIR/dist"
-CORTEX_API_MODEL=$alias CORTEX_API_MAX_OUTPUT_TOKENS=512 CORTEX_API_DIST_DIR=$E2E_DIR/dist \
+CORTEX_API_MODEL=$alias CORTEX_API_DIST_DIR=$E2E_DIR/dist \
   "$CORTEX_API" --listen "127.0.0.1:$E2E_API_PORT" --llama "http://127.0.0.1:$llama_port" \
   --database-url "$DATABASE_URL" > "$E2E_DIR/cortex-api.log" 2>&1 &
 pids+=($!)

@@ -48,7 +48,8 @@ pub enum Outcome {
 }
 
 pub async fn maybe(state: &AppState, user: Uuid, headers: &HeaderMap, body: &Bytes) -> Outcome {
-    let Some(mut payload) = inference::decode_body(headers, body.clone())
+    let Some(mut payload) = inference::decode_body_async(headers, body.clone())
+        .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     else {
@@ -318,10 +319,11 @@ async fn post_llama(state: &AppState, origin: &str, payload: &Value) -> Result<V
     let url = format!("{}/v1/responses", origin.trim_end_matches('/'));
     let mut payload = payload.clone();
     inference::demote_late_system(&mut payload);
-    crate::reasoning::translate(
+    crate::reasoning::translate_with_mode(
         "/v1/responses",
         &mut payload,
         state.config.reasoning_budgets.as_ref(),
+        state.config.reasoning_mode,
     );
     let mut request = state.http.post(url).json(&payload);
     if let Some(key) = state
@@ -408,7 +410,7 @@ async fn lookup(
         .append_pair("q", query)
         .append_pair("count", "5");
     let response = state
-        .http
+        .http_pooled
         .get(url)
         .header("X-Subscription-Token", token)
         .send()

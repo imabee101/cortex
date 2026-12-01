@@ -13,7 +13,7 @@ mod reasoning;
 mod relay;
 mod search;
 
-pub use reasoning::ReasoningBudgets;
+pub use reasoning::{ReasoningBudgets, ReasoningMode};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -98,6 +98,20 @@ pub struct Config {
     pub reasoning_budgets: Option<ReasoningBudgets>,
     /// Level marked default on the model entry. The process default is `medium`.
     pub reasoning_default: String,
+    /// Translation strategy for reasoning effort (`BudgetOnly` for Qwen3.5, `NativeAndBudget` for Qwen3.8).
+    pub reasoning_mode: ReasoningMode,
+    /// Optional auto-compaction threshold percent advertised in `/v1/models`.
+    pub auto_compact_threshold_percent: Option<u8>,
+    /// Optional inference stream idle timeout seconds advertised in `/v1/models`.
+    pub inference_idle_timeout_secs: Option<u64>,
+    /// Optional consecutive 429 retry threshold advertised in `/v1/models`.
+    pub rate_limit_retry_threshold: Option<u32>,
+    /// Optional maximum request body bytes advertised in `/v1/models`.
+    pub max_request_bytes: Option<u64>,
+    /// Optional system prompt label advertised in `/v1/models`.
+    pub system_prompt_label: Option<String>,
+    /// Emit `; Secure` on browser session cookies even when not signaled via `X-Forwarded-Proto`.
+    pub secure_cookies: bool,
 }
 
 impl Config {
@@ -140,6 +154,13 @@ impl Config {
             props_refresh_secs: 60,
             reasoning_budgets: None,
             reasoning_default: "medium".to_owned(),
+            reasoning_mode: ReasoningMode::BudgetOnly,
+            auto_compact_threshold_percent: None,
+            inference_idle_timeout_secs: None,
+            rate_limit_retry_threshold: None,
+            max_request_bytes: None,
+            system_prompt_label: None,
+            secure_cookies: false,
         }
     }
 }
@@ -160,8 +181,11 @@ pub struct AppState {
     pub embed_breaker: Arc<limits::Breaker>,
     pub slot_context: Arc<AtomicU64>,
     pub vision: Arc<AtomicBool>,
+    /// Unpooled client for `llama-server` (which closes idle keep-alive sockets on its own timer).
     pub http: reqwest::Client,
-    pub relay: tokio::sync::broadcast::Sender<i64>,
+    /// Keep-alive pooled client for external HTTPS (Brave Search) and dedicated embedding servers.
+    pub http_pooled: reqwest::Client,
+    pub relay: tokio::sync::broadcast::Sender<Arc<relay::RelayEvent>>,
     pub search: Arc<search::SearchState>,
     pub slots: Arc<limits::SlotQueue>,
 }
@@ -217,6 +241,13 @@ pub async fn serve(config: Config) -> anyhow::Result<Running> {
         .tcp_user_timeout(Duration::from_secs(600))
         .build()
         .map_err(|_| anyhow::anyhow!("http client failed"))?;
+    #[allow(clippy::disallowed_methods)]
+    let http_pooled = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| anyhow::anyhow!("pooled http client failed"))?;
     let slot_context = Arc::new(AtomicU64::new(0));
     let vision = Arc::new(AtomicBool::new(false));
     let mut parallel = config.parallel;
@@ -242,7 +273,7 @@ pub async fn serve(config: Config) -> anyhow::Result<Running> {
     let parallel = parallel.max(1);
     let relay_url = config.database_url.clone();
     let (relay_tx, _) = tokio::sync::broadcast::channel(256);
-    relay::spawn_listener(relay_url, relay_tx.clone());
+    relay::spawn_listener(relay_url, db.clone(), relay_tx.clone());
     let slots = Arc::new(limits::SlotQueue::new(
         parallel,
         config.queue_max,
@@ -262,6 +293,7 @@ pub async fn serve(config: Config) -> anyhow::Result<Running> {
         slot_context,
         vision,
         http,
+        http_pooled,
         relay: relay_tx,
         search: Arc::new(search::SearchState::default()),
         slots,

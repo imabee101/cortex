@@ -2,19 +2,22 @@
 Description=llama-server for cortex-api (127.0.0.1:8080, bearer token)
 After=network-online.target
 Wants=network-online.target
-# serve.sh binds the public address when TLS is configured; this unit must never.
+# llm.service holds the GPU and public port; never run both.
 Conflicts=llm.service
 
 [Service]
 User=imma
-# Reuses the llm project's launcher, which checks the model size and builds the
-# argv from the pinned profile. Empty TLS values keep it on loopback.
-# The model is Cortex's own setting: the launcher's default profile moves with the llm project.
-Environment=MODEL_PROFILE=qwen3.5-9b-uncensored HOST=127.0.0.1 PORT=8080 TLS_CERT= TLS_KEY= API_KEY_FILE=/etc/llm/api-key
-ExecStart=/home/imma/projects/llm/scripts/serve.sh run
+# Optional host overrides: MODEL_PROFILE, MODEL_SHA256, MODEL_BYTES, CTX, PARALLEL, KV_TYPE, MTP_MAX.
+EnvironmentFile=-/etc/cortex/llama.env
+Environment=MODEL_PROFILE=qwen3.8-27b-uncensored HOST=127.0.0.1 PORT=8080 API_KEY_FILE=/etc/llm/api-key
+ExecStart=/opt/cortex/deploy/cortex-llama.sh run
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

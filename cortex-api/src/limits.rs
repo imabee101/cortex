@@ -116,10 +116,39 @@ pub enum Busy {
     Timeout,
 }
 
-/// A bounded wait in front of the `llama-server --parallel` slots.
+/// Guard for an acquired inference slot; automatically returns the permit or absorbs a pending
+/// scale-down when dropped.
+pub struct SlotPermit {
+    permit: Option<OwnedSemaphorePermit>,
+    in_flight: Arc<AtomicUsize>,
+    shrink_pending: Arc<AtomicUsize>,
+}
+
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        if let Some(permit) = self.permit.take() {
+            let absorb = self
+                .shrink_pending
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                    pending.checked_sub(1)
+                })
+                .is_ok();
+            if absorb {
+                permit.forget();
+            }
+        }
+    }
+}
+
+/// A bounded wait in front of the `llama-server --parallel` slots, supporting dynamic resizes
+/// when `llama-server` restarts with a different slot count.
 pub struct SlotQueue {
     slots: Arc<Semaphore>,
-    capacity: usize,
+    capacity: AtomicUsize,
+    in_flight: Arc<AtomicUsize>,
+    shrink_pending: Arc<AtomicUsize>,
+    resize_lock: Mutex<()>,
     waiting: AtomicUsize,
     max_waiting: usize,
     wait: Duration,
@@ -128,9 +157,13 @@ pub struct SlotQueue {
 
 impl SlotQueue {
     pub fn new(capacity: usize, max_waiting: usize, wait: Duration) -> Self {
+        let capacity = capacity.max(1);
         Self {
             slots: Arc::new(Semaphore::new(capacity)),
-            capacity,
+            capacity: AtomicUsize::new(capacity),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            shrink_pending: Arc::new(AtomicUsize::new(0)),
+            resize_lock: Mutex::new(()),
             waiting: AtomicUsize::new(0),
             max_waiting,
             wait,
@@ -139,7 +172,7 @@ impl SlotQueue {
     }
 
     pub fn in_flight(&self) -> usize {
-        self.capacity.saturating_sub(self.slots.available_permits())
+        self.in_flight.load(Ordering::Relaxed)
     }
 
     pub fn waiting(&self) -> usize {
@@ -147,12 +180,61 @@ impl SlotQueue {
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.capacity.load(Ordering::Relaxed)
     }
 
-    pub async fn acquire(&self) -> Result<OwnedSemaphorePermit, Busy> {
+    /// Adjust the slot count at runtime without disturbing in-flight requests.
+    pub fn resize(&self, new_capacity: usize) {
+        let new_capacity = new_capacity.max(1);
+        let Ok(_guard) = self.resize_lock.lock() else {
+            return;
+        };
+        let current = self.capacity.load(Ordering::Relaxed);
+        if new_capacity == current {
+            return;
+        }
+        if new_capacity > current {
+            let mut to_add = new_capacity - current;
+            let _ =
+                self.shrink_pending
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                        let canceled = pending.min(to_add);
+                        to_add -= canceled;
+                        Some(pending - canceled)
+                    });
+            if to_add > 0 {
+                self.slots.add_permits(to_add);
+            }
+        } else {
+            let mut to_remove = current - new_capacity;
+            while to_remove > 0 {
+                match self.slots.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        permit.forget();
+                        to_remove -= 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if to_remove > 0 {
+                self.shrink_pending.fetch_add(to_remove, Ordering::AcqRel);
+            }
+        }
+        self.capacity.store(new_capacity, Ordering::Relaxed);
+    }
+
+    fn wrap(&self, permit: OwnedSemaphorePermit) -> SlotPermit {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        SlotPermit {
+            permit: Some(permit),
+            in_flight: self.in_flight.clone(),
+            shrink_pending: self.shrink_pending.clone(),
+        }
+    }
+
+    pub async fn acquire(&self) -> Result<SlotPermit, Busy> {
         if let Ok(permit) = self.slots.clone().try_acquire_owned() {
-            return Ok(permit);
+            return Ok(self.wrap(permit));
         }
         if self.waiting.fetch_add(1, Ordering::Relaxed) >= self.max_waiting {
             self.waiting.fetch_sub(1, Ordering::Relaxed);
@@ -162,7 +244,7 @@ impl SlotQueue {
         let result = tokio::time::timeout(self.wait, self.slots.clone().acquire_owned()).await;
         self.waiting.fetch_sub(1, Ordering::Relaxed);
         match result {
-            Ok(Ok(permit)) => Ok(permit),
+            Ok(Ok(permit)) => Ok(self.wrap(permit)),
             _ => {
                 self.rejected.fetch_add(1, Ordering::Relaxed);
                 Err(Busy::Timeout)
@@ -231,5 +313,29 @@ mod tests {
         let queue = SlotQueue::new(1, 4, Duration::from_millis(50));
         let _held = queue.acquire().await.ok().expect("slot");
         assert!(matches!(queue.acquire().await, Err(Busy::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn slot_queue_resizes_up_and_down_while_permits_are_held() {
+        let queue = SlotQueue::new(1, 2, Duration::from_millis(50));
+        let first = queue.acquire().await.ok().expect("first");
+        assert_eq!(queue.in_flight(), 1);
+        queue.resize(2);
+        assert_eq!(queue.capacity(), 2);
+        let second = queue.acquire().await.ok().expect("second");
+        assert_eq!(queue.in_flight(), 2);
+
+        // Shrink back to 1 while both slots are held: the next drop absorbs the removed permit.
+        queue.resize(1);
+        assert_eq!(queue.capacity(), 1);
+        drop(first);
+        assert_eq!(queue.in_flight(), 1);
+        assert!(matches!(queue.acquire().await, Err(Busy::Timeout)));
+        drop(second);
+        assert_eq!(queue.in_flight(), 0);
+        let third = queue.acquire().await.ok().expect("third");
+        assert_eq!(queue.in_flight(), 1);
+        drop(third);
+        assert_eq!(queue.in_flight(), 0);
     }
 }

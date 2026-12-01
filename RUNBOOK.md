@@ -4,7 +4,7 @@
 
 | Unit | Role | Bind |
 |---|---|---|
-| `cortex-edge` | Caddy: TLS, HSTS, 32 MB body cap, 10 min idle/read, no response buffering, `/metrics` hidden | the host's public IPv6 address, port 443, LAN IPv4 reaches it through the `llm-v4` socket unit |
+| `cortex-edge` | Caddy: TLS, HSTS, 32 MB body cap, 10 min idle/read, no response buffering, `/metrics` hidden | DNS-resolved LAN IPv4 + `tcp6/[::]:443` via `/opt/cortex/deploy/cortex-edge.sh` (no hardcoded IPv6) |
 | `cortex-api` | OIDC issuer, control plane, inference gateway, search, sync, WebSocket relay | `127.0.0.1:8787` |
 | `cortex-llama` | `llama-server --jinja`, bearer token from `/etc/llm/api-key` | `127.0.0.1:8080` |
 | `cortex-embed` | second `llama-server --embeddings` on the CPU (the GPU is full), same bearer token | `127.0.0.1:8081` |
@@ -18,7 +18,7 @@ Outbound from cortex-api: `api.search.brave.com:443` only, plus the host resolve
 
 - Rust `1.94.0` (`rust-toolchain.toml`); dependencies by committed `Cargo.lock`; build with `--locked`.
 - llama.cpp `99b9548` (version `0.5.0-dev`, build 1), at `/home/imma/projects/llm/.opt/llama.cpp/bin/llama-server`.
-- Model profile `qwen3.5-9b-uncensored`, set in `cortex-llama.service`: `Qwen3.5-9B-Uncensored-BF16.gguf`, 18407321440 bytes, sha256 `d41cb54685118b4bfb00189c42154d7c2a14fbc6193a1bccf97f056812e79b71`, alias `Qwen3.5-9B-Uncensored` (also `CORTEX_API_MODEL` in `cortex-api.service`); `serve.sh` refuses a file that does not match. Changing the model means changing both units.
+- Model profile `qwen3.8-27b-uncensored`, set in `cortex-llama.service` and served by `/opt/cortex/deploy/cortex-llama.sh`: `HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF` (`Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf`, 17923393664 bytes, sha256 `ba36dc3c2b2ff5e0aa5d71092a8894546996a6a119ae391803dda07cdc08516d`, `q8_0` KV cache, `--spec-type draft-mtp --spec-draft-n-max 3`, alias `Qwen3.8-27B-Uncensored`, matching `CORTEX_API_MODEL` in `cortex-api.service`). Optional overrides (such as `CTX=65536`) go in `/etc/cortex/llama.env`. Profile `qwen3.5-9b-uncensored` (`Qwen3.5-9B-Uncensored-BF16.gguf`, sha256 `d41cb54685118b4bfb00189c42154d7c2a14fbc6193a1bccf97f056812e79b71`) remains available in `cortex-llama.sh` for rollback. Changing the model means changing both `cortex-llama.service` (or `/etc/cortex/llama.env`) and `cortex-api.service`.
 - Embedding model `Qwen3-Embedding-0.6B-Q8_0.gguf` at `/opt/cortex/models`, sha256 `06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439`; `cortex-embed.service` refuses any other file. Vectors are 1024-dimensional (`CORTEX_API_EMBED_DIMENSIONS`).
 - `llm.service` (the llm project's public llama-server) must stay disabled: it binds the same address on 443, which the edge owns, and the GPU the generation model needs.
 - PostgreSQL 18.6, Caddy 2.11.4.
@@ -41,7 +41,7 @@ Limits in `cortex-api.service` override the code defaults: queue 256 deep and 54
 
 `/v1/models` reports llama-server's real window (`n_ctx` from `/props`), and every inference response carries it in `x-cortex-context-window`. The client compacts at 85% of it, counting exactly up to the last response and at 4 bytes a token since, which runs below llama's count on code. When a request still overflows, llama-server's `exceed_context_size_error` reaches the client unchanged with half the window in that header: the client compacts only when its count is over the reported window, then resubmits, and the next success restores the full window.
 
-Knobs (environment, defaults in `cortex-api/src/main.rs`): `CORTEX_API_EMBED`, `_EMBED_MODEL`, `_EMBED_DIMENSIONS` (memory embeddings are advertised in settings only when the first two are set), `_DIST_DIR`, `CORTEX_API_PARALLEL` (0 reads slots from llama), `_QUEUE_MAX` 8, `_QUEUE_WAIT_SECS` 30, `_IP_RATE_PER_MIN`, `_USER_RATE_PER_MIN`, `_KEY_LIMIT` 25 (live API keys per account), `_INFERENCE_PER_MIN`, `_DAILY_INFERENCE_QUOTA`, `_DAILY_SEARCH_QUOTA`, `_TELEMETRY_RETENTION_DAYS`, `_REASONING_BUDGETS` (`level=tokens,...`; unset advertises no effort menu and leaves thinking unbounded) with `_REASONING_DEFAULT` (`medium`).
+Knobs (environment, defaults in `cortex-api/src/main.rs`): `CORTEX_API_EMBED`, `_EMBED_MODEL`, `_EMBED_DIMENSIONS` (memory embeddings are advertised in settings only when the first two are set), `_DIST_DIR`, `CORTEX_API_PARALLEL` (0 reads slots from llama and tracks `/props` changes), `_QUEUE_MAX` 8, `_QUEUE_WAIT_SECS` 30, `_IP_RATE_PER_MIN`, `_USER_RATE_PER_MIN`, `_KEY_LIMIT` 25 (live API keys per account), `_INFERENCE_PER_MIN`, `_DAILY_INFERENCE_QUOTA`, `_DAILY_SEARCH_QUOTA`, `_TELEMETRY_RETENTION_DAYS`, `_REASONING_MODE` (`budget` for Qwen3.5 or `native` for Qwen3.8 template effort + `none=0` thinking off), `_REASONING_BUDGETS` (`level=tokens,...`), `_REASONING_DEFAULT` (`medium`), `_AUTO_COMPACT_PERCENT`, `_IDLE_TIMEOUT_SECS`, `_RATE_LIMIT_RETRY_THRESHOLD`, `_MAX_REQUEST_BYTES`, `_SYSTEM_PROMPT_LABEL`, `_SECURE_COOKIES` (`true`).
 
 ## Check
 
@@ -52,7 +52,7 @@ Knobs (environment, defaults in `cortex-api/src/main.rs`): `CORTEX_API_EMBED`, `
 
 ## Rollback
 
-1. Binary and pointer: `sudo ln -sfn /opt/cortex/releases/<previous> /opt/cortex/current && sudo systemctl restart cortex-api`, and write the previous version into `/opt/cortex/dist/stable`. Signing keys live in Postgres, so issued tokens keep verifying.
+1. Binary and pointer: `sudo /opt/cortex/deploy/switch-release.sh <previous-timestamp>`, and write the previous version into `/opt/cortex/dist/stable`. Signing keys live in Postgres, so issued tokens keep verifying.
 2. Data: `restore-test.sh` shows the procedure; to roll back for real, stop cortex-api, `pg_restore --clean --if-exists -d cortex /var/backups/cortex/cortex.dump`, start it.
 3. Done when `/readyz` is 200 and a signed-in `GET /v1/models` is 200.
 

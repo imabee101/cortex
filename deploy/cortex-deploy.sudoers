@@ -1,2 +1,2 @@
-# The release workflow's runner user: repoint the live binary and restart the service, nothing else.
-cortex-deploy ALL=(root) NOPASSWD: /usr/bin/ln -sfn /opt/cortex/releases/* /opt/cortex/current, /usr/bin/systemctl restart cortex-api.service
+# The release workflow's runner user: switch to a validated timestamped release and restart cortex-api.
+cortex-deploy ALL=(root) NOPASSWD: /opt/cortex/deploy/switch-release.sh [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z

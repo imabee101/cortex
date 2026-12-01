@@ -842,3 +842,68 @@ async fn hosted_search_sends_the_reasoning_budget() {
     assert!(sent[0].get("reasoning").is_none(), "{:?}", sent[0]);
     assert_eq!(sent[1]["reasoning_budget_tokens"], 8192, "{:?}", sent[1]);
 }
+
+#[tokio::test]
+async fn models_knobs_metrics_headers_and_secure_cookies() {
+    let api = start("cortex_api_hard_tuning", |config| {
+        config.auto_compact_threshold_percent = Some(75);
+        config.inference_idle_timeout_secs = Some(540);
+        config.rate_limit_retry_threshold = Some(5);
+        config.max_request_bytes = Some(33_554_432);
+        config.system_prompt_label = Some("Qwen 3.8 27B".to_owned());
+    })
+    .await;
+    let token = sign_in(&api, "tuning@example.com").await;
+
+    let models: Value = api
+        .http
+        .get(format!("{}/v1/models", api.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("models")
+        .json()
+        .await
+        .expect("json");
+    let entry = &models["data"][0];
+    assert_eq!(entry["auto_compact_threshold_percent"], 75);
+    assert_eq!(entry["inference_idle_timeout_secs"], 540);
+    assert_eq!(entry["rate_limit_retry_threshold"], 5);
+    assert_eq!(entry["max_request_bytes"], 33_554_432);
+    assert_eq!(entry["system_prompt_label"], "Qwen 3.8 27B");
+
+    let metrics = api
+        .http
+        .get(format!("{}/metrics", api.base))
+        .send()
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("text");
+    assert!(metrics.contains("# HELP cortex_api_requests_total"));
+    assert!(metrics.contains("# TYPE cortex_api_inference_slots gauge"));
+
+    // A login proxied over HTTPS from loopback receives a Secure session cookie.
+    let res = api
+        .http
+        .post(format!("{}/login", api.base))
+        .header("x-forwarded-proto", "https")
+        .form(&[
+            ("email", "tuning@example.com"),
+            ("password", "correct-horse"),
+            ("next", "/authorize"),
+        ])
+        .send()
+        .await
+        .expect("login");
+    let cookie = res
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("set-cookie");
+    assert!(
+        cookie.contains("HttpOnly") && cookie.contains("Secure"),
+        "expected Secure cookie: {cookie}"
+    );
+}

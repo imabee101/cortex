@@ -30,18 +30,75 @@ pub fn effort_menu(api_backend: &str, default: &str) -> Value {
     )
 }
 
-/// Applies a budget for the level, then removes the level string. With no table, the built-in
-/// map is used so an advertised level is never forwarded without a budget.
-pub fn translate(path: &str, payload: &mut Value, budgets: Option<&ReasoningBudgets>) {
-    match budgets {
-        Some(budgets) => finish(path, payload, budgets),
-        None => finish(path, payload, &ReasoningBudgets::builtin()),
+/// How `cortex-api` translates the harness reasoning effort for `llama-server`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReasoningMode {
+    /// Qwen3.5 compatibility: every level maps to a positive token budget and effort strings are
+    /// stripped so `llama-server` never disables thinking via `"none"`.
+    #[default]
+    BudgetOnly,
+    /// Qwen3.8 native mode: `"none"` disables thinking (`chat_template_kwargs.enable_thinking=false`
+    /// and `reasoning_budget_tokens=0`); higher levels forward the mapped template `reasoning_effort`
+    /// (`low` | `medium` | `high`) AND apply the configured token budget as a safety ceiling.
+    NativeAndBudget,
+}
+
+impl ReasoningMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "budget" | "budget_only" => Ok(Self::BudgetOnly),
+            "native" | "native_and_budget" => Ok(Self::NativeAndBudget),
+            other => Err(format!(
+                "reasoning mode `{other}` is not one of budget, native"
+            )),
+        }
     }
 }
 
-fn finish(path: &str, payload: &mut Value, budgets: &ReasoningBudgets) {
-    budgets.apply(path, payload);
+/// Applies a budget for the level, then removes the level string. With no table, the built-in
+/// map is used so an advertised level is never forwarded without a budget.
+#[cfg(test)]
+pub fn translate(path: &str, payload: &mut Value, budgets: Option<&ReasoningBudgets>) {
+    translate_with_mode(path, payload, budgets, ReasoningMode::BudgetOnly);
+}
+
+/// Translates the harness reasoning effort using the configured [`ReasoningMode`].
+pub fn translate_with_mode(
+    path: &str,
+    payload: &mut Value,
+    budgets: Option<&ReasoningBudgets>,
+    mode: ReasoningMode,
+) {
+    match budgets {
+        Some(budgets) => finish(path, payload, budgets, mode),
+        None => finish(path, payload, &ReasoningBudgets::builtin_for(mode), mode),
+    }
+}
+
+fn finish(path: &str, payload: &mut Value, budgets: &ReasoningBudgets, mode: ReasoningMode) {
+    budgets.apply_with_mode(path, payload, mode);
     strip_level(path, payload);
+}
+
+fn map_native_effort(level: &str) -> Option<&'static str> {
+    match level {
+        "minimal" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" | "xhigh" | "max" => Some("high"),
+        _ => None,
+    }
+}
+
+fn set_template_kwarg(object: &mut serde_json::Map<String, Value>, key: &str, val: Value) {
+    let entry = object
+        .entry("chat_template_kwargs".to_owned())
+        .or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    if let Some(kwargs) = entry.as_object_mut() {
+        kwargs.insert(key.to_owned(), val);
+    }
 }
 
 fn strip_level(path: &str, payload: &mut Value) {
@@ -84,6 +141,12 @@ impl ReasoningBudgets {
     /// `spec` is `level=tokens,...` (for example `low=2048,medium=8192,high=16384`); `default`
     /// names one of its levels.
     pub fn parse(spec: &str, default: &str) -> Result<Self, String> {
+        Self::parse_with_mode(spec, default, ReasoningMode::BudgetOnly)
+    }
+
+    /// Parses a budget spec for the given [`ReasoningMode`]. In [`ReasoningMode::NativeAndBudget`],
+    /// `none=0` is accepted so `"none"` disables thinking cleanly.
+    pub fn parse_with_mode(spec: &str, default: &str, mode: ReasoningMode) -> Result<Self, String> {
         let mut levels: Vec<(String, u32)> = Vec::new();
         for entry in spec
             .split(',')
@@ -103,11 +166,12 @@ impl ReasoningBudgets {
             if levels.iter().any(|(known, _)| known == level) {
                 return Err(format!("reasoning level `{level}` is listed twice"));
             }
+            let allow_zero = mode == ReasoningMode::NativeAndBudget && level == "none";
             let tokens: u32 = tokens
                 .trim()
                 .parse()
                 .ok()
-                .filter(|tokens| *tokens > 0)
+                .filter(|tokens| *tokens > 0 || allow_zero)
                 .ok_or_else(|| {
                     format!("reasoning budget for `{level}` is not a positive integer")
                 })?;
@@ -130,11 +194,24 @@ impl ReasoningBudgets {
     /// Budgets used when the process has no `CORTEX_API_REASONING_BUDGETS`. The client does not
     /// read these numbers. `none` is positive because llama.cpp closes the think block at 0.
     pub fn builtin() -> Self {
-        Self::parse(
-            "none=1024,minimal=2048,low=4096,medium=8192,high=16384,xhigh=32768,max=65536",
-            "medium",
-        )
-        .expect("builtin reasoning budgets")
+        Self::builtin_for(ReasoningMode::BudgetOnly)
+    }
+
+    pub fn builtin_for(mode: ReasoningMode) -> Self {
+        match mode {
+            ReasoningMode::BudgetOnly => Self::parse_with_mode(
+                "none=1024,minimal=2048,low=4096,medium=8192,high=16384,xhigh=32768,max=65536",
+                "medium",
+                mode,
+            )
+            .expect("builtin reasoning budgets"),
+            ReasoningMode::NativeAndBudget => Self::parse_with_mode(
+                "none=0,minimal=1024,low=2048,medium=6144,high=12288,xhigh=16384,max=24576",
+                "medium",
+                mode,
+            )
+            .expect("builtin native reasoning budgets"),
+        }
     }
 
     pub fn covers_menu(&self) -> bool {
@@ -174,6 +251,10 @@ impl ReasoningBudgets {
     /// A messages request with no effort is left unchanged: the harness omits both `none` and
     /// `minimal` on that route, so a missing effort is not a request for the default.
     pub fn apply(&self, path: &str, payload: &mut Value) {
+        self.apply_with_mode(path, payload, ReasoningMode::BudgetOnly);
+    }
+
+    pub fn apply_with_mode(&self, path: &str, payload: &mut Value, mode: ReasoningMode) {
         let Some(object) = payload.as_object_mut() else {
             return;
         };
@@ -189,7 +270,8 @@ impl ReasoningBudgets {
         } else {
             object.get("reasoning_effort")
         }
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .map(str::to_owned);
         // On messages, no effort string means the harness sent none or minimal, or a side call
         // that did not choose a level. Enabling thinking here would turn an explicit off into
         // the default budget. Chat and responses still carry those levels as strings.
@@ -203,11 +285,17 @@ impl ReasoningBudgets {
                 return;
             }
         }
-        let budget = match level {
-            None => self.budget(&self.default),
-            Some(level) => self.budget(level),
-        };
-        let Some(budget) = budget else {
+        let effective = level.as_deref().unwrap_or(self.default.as_str());
+        if mode == ReasoningMode::NativeAndBudget && effective == "none" {
+            if messages {
+                object.insert("thinking".to_owned(), json!({"type": "disabled"}));
+            } else {
+                set_template_kwarg(object, "enable_thinking", json!(false));
+                object.insert("reasoning_budget_tokens".to_owned(), json!(0));
+            }
+            return;
+        }
+        let Some(budget) = self.budget(effective) else {
             return;
         };
         // llama-server reads a messages request's budget only from Anthropic's enabled thinking;
@@ -218,6 +306,11 @@ impl ReasoningBudgets {
                 json!({"type": "enabled", "budget_tokens": budget}),
             );
         } else {
+            if mode == ReasoningMode::NativeAndBudget
+                && let Some(mapped) = map_native_effort(effective)
+            {
+                set_template_kwarg(object, "reasoning_effort", json!(mapped));
+            }
             object.insert("reasoning_budget_tokens".to_owned(), json!(budget));
         }
     }
@@ -409,5 +502,63 @@ mod tests {
                 .iter()
                 .any(|item| item["default"] == true)
         );
+    }
+
+    #[test]
+    fn native_mode_disables_thinking_on_none_and_forwards_mapped_effort() {
+        let budgets = ReasoningBudgets::builtin_for(ReasoningMode::NativeAndBudget);
+        assert!(budgets.covers_menu());
+        assert!(
+            ReasoningBudgets::parse_with_mode("low=0", "low", ReasoningMode::NativeAndBudget)
+                .is_err()
+        );
+
+        let mut none = json!({"reasoning_effort": "none", "messages": []});
+        translate_with_mode(
+            "/v1/chat/completions",
+            &mut none,
+            Some(&budgets),
+            ReasoningMode::NativeAndBudget,
+        );
+        assert!(none.get("reasoning_effort").is_none());
+        assert_eq!(none["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(none["reasoning_budget_tokens"], 0);
+
+        let mut xhigh = json!({
+            "reasoning_effort": "xhigh",
+            "chat_template_kwargs": {"custom": true},
+            "messages": []
+        });
+        translate_with_mode(
+            "/v1/chat/completions",
+            &mut xhigh,
+            Some(&budgets),
+            ReasoningMode::NativeAndBudget,
+        );
+        assert!(xhigh.get("reasoning_effort").is_none());
+        assert_eq!(xhigh["chat_template_kwargs"]["reasoning_effort"], "high");
+        assert_eq!(xhigh["chat_template_kwargs"]["custom"], true);
+        assert_eq!(xhigh["reasoning_budget_tokens"], 16384);
+
+        let mut minimal = json!({"reasoning": {"effort": "minimal"}, "input": []});
+        translate_with_mode(
+            "/v1/responses",
+            &mut minimal,
+            Some(&budgets),
+            ReasoningMode::NativeAndBudget,
+        );
+        assert!(minimal.get("reasoning").is_none());
+        assert_eq!(minimal["chat_template_kwargs"]["reasoning_effort"], "low");
+        assert_eq!(minimal["reasoning_budget_tokens"], 1024);
+
+        let mut messages_none = json!({"output_config": {"effort": "none"}, "messages": []});
+        translate_with_mode(
+            "/v1/messages",
+            &mut messages_none,
+            Some(&budgets),
+            ReasoningMode::NativeAndBudget,
+        );
+        assert_eq!(messages_none["thinking"], json!({"type": "disabled"}));
+        assert!(messages_none["output_config"].get("effort").is_none());
     }
 }

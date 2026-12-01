@@ -422,7 +422,10 @@ impl Db {
             });
         }
         if !keys.iter().any(|k| k.retired_at.is_none()) {
-            let fresh = jwt::generate_key().map_err(|_| DbError::Key)?;
+            let fresh = tokio::task::spawn_blocking(jwt::generate_key)
+                .await
+                .map_err(|_| DbError::Key)?
+                .map_err(|_| DbError::Key)?;
             insert_key(&client, &fresh).await?;
             keys.push(fresh);
         }
@@ -445,7 +448,10 @@ impl Db {
                 return Box::pin(self.load_keys()).await;
             }
             keys[active_idx].retired_at = Some(Utc::now());
-            let fresh = jwt::generate_key().map_err(|_| DbError::Key)?;
+            let fresh = tokio::task::spawn_blocking(jwt::generate_key)
+                .await
+                .map_err(|_| DbError::Key)?
+                .map_err(|_| DbError::Key)?;
             insert_key(&client, &fresh).await?;
             keys.push(fresh);
         }

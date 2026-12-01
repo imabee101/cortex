@@ -281,7 +281,8 @@ pub async fn login(
         );
     }
     let user = user.expect("password matched a user");
-    match open_session(&state, user.id).await {
+    let secure = state.config.secure_cookies || is_forwarded_https(addr.0, &headers);
+    match open_session(&state, user.id, secure).await {
         Ok(cookie) => see_other(cookie, &form.next, "Sign in"),
         Err(()) => html(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -369,7 +370,8 @@ pub async fn register(
             );
         }
     };
-    match open_session(&state, user_id).await {
+    let secure = state.config.secure_cookies || is_forwarded_https(addr.0, &headers);
+    match open_session(&state, user_id, secure).await {
         Ok(cookie) => see_other(cookie, &next, "Create account"),
         Err(()) => html(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -725,9 +727,18 @@ async fn verify_password(password: &str, encoded: &str) -> bool {
     .unwrap_or(false)
 }
 
+fn is_forwarded_https(addr: SocketAddr, headers: &HeaderMap) -> bool {
+    addr.ip().is_loopback()
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
+}
+
 async fn open_session(
     state: &AppState,
     user_id: uuid::Uuid,
+    secure: bool,
 ) -> Result<axum::http::HeaderValue, ()> {
     let id = jwt::random_token();
     let expires = Utc::now() + Duration::hours(12);
@@ -736,7 +747,8 @@ async fn open_session(
         .insert_session(&id, user_id, expires)
         .await
         .map_err(|_| ())?;
-    let value = format!("session={id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200");
+    let suffix = if secure { "; Secure" } else { "" };
+    let value = format!("session={id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200{suffix}");
     axum::http::HeaderValue::from_str(&value).map_err(|_| ())
 }
 

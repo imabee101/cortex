@@ -2,14 +2,16 @@
 Description=TLS edge for llm.imabee.com (Caddy to cortex-api)
 After=network-online.target cortex-api.service
 Wants=network-online.target
+Conflicts=llm-v4.socket llm-v4.service
 
 [Service]
 User=imma
+EnvironmentFile=-/etc/cortex/edge.env
 Environment=XDG_DATA_HOME=%S/cortex-edge XDG_CONFIG_HOME=%S/cortex-edge
 StateDirectory=cortex-edge
 RuntimeDirectory=cortex-edge
-ExecStart=/usr/bin/caddy run --config /etc/cortex/Caddyfile --adapter caddyfile
-ExecReload=/usr/bin/caddy reload --config /etc/cortex/Caddyfile --adapter caddyfile --address unix//run/cortex-edge/admin.sock --force
+ExecStart=/opt/cortex/deploy/cortex-edge.sh run
+ExecReload=/opt/cortex/deploy/cortex-edge.sh reload
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
