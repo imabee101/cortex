@@ -33,13 +33,13 @@ One command on every platform: macOS, Linux, WSL, and Windows in Git Bash (it in
 flowchart LR
   C["cortex<br/>TUI / headless / ACP"] -- "TLS 443" --> E["llm.imabee.com<br/>Caddy"]
   E --> A["cortex-api<br/>auth, control plane, inference, search"]
-  A --> L["llama-server<br/>--jinja"]
+  A --> L["cortex-engine<br/>inference"]
   A --> P[("PostgreSQL")]
   A -. "web search only" .-> B["Brave Search"]
 ```
 
 - **One host.** The client contacts `llm.imabee.com` and nothing else. No telemetry leaves it.
-- **`cortex-api`** (Rust, [`cortex-api/`](cortex-api)) is the server the client was built for: OIDC login,
+- **`cortex-api`** (Rust, in [cortex-engine](https://github.com/imabee101/cortex-engine)) is the server the client was built for: OIDC login,
   models and settings, `chat_completions` / `responses` / `messages` streaming, memory embeddings,
   server-side web search, session sync, and the update feed.
 - **The client is a rename and nothing more.** All translation lives in the server, so the harness
@@ -51,9 +51,9 @@ One workflow, [`ci.yml`](.github/workflows/ci.yml), driven by the event. Cheap c
 
 ```mermaid
 flowchart LR
-  P(["pull request"]) --> G["gates<br/>fmt · clippy · audit · brand"] --> T["tests<br/>nextest · coverage"]
+  P(["pull request"]) --> G["gates<br/>check · audit · brand"]
   M(["merge to main"]) --> G
-  T -- "main, Rust changed" --> B["build x4<br/>once per platform"] --> R["publish<br/>pre-release"]
+  G -- "main, Rust changed" --> B["build x4<br/>once per platform"] --> R["publish<br/>pre-release"]
   R --> D["deploy<br/>update feed"] --> PR["promote<br/>stable tag + latest"]
 ```
 
@@ -62,7 +62,7 @@ flowchart LR
 - Every merge that changes Rust ships with no manual step: the same verified bytes go to the feed `cortex update` reads, the previous client must update itself to them or the host rolls back, and only then does CI tag `vX.Y.Z` and mark the release latest.
 - Assets carry `SHA256SUMS` and a build-provenance attestation: `gh attestation verify <file> --repo imabee101/cortex`.
 
-Operations (deploy host, limits, backups, rollback) are in [`RUNBOOK.md`](RUNBOOK.md).
+The release pipeline and the update feed are in [`RUNBOOK.md`](RUNBOOK.md). This repository is the client only: the server, the inference engine and the host deployment live in cortex-engine. The server code as it last stood here is parked on the `legacy/server` branch.
 
 ## Build from source
 
@@ -72,7 +72,6 @@ Rust is pinned by [`rust-toolchain.toml`](rust-toolchain.toml). Proto codegen ne
 ```sh
 cargo run -p cortex-pager-bin                 # build and launch the TUI
 cargo build -p cortex-pager-bin --release     # target/release/cortex-pager (shipped as `cortex`)
-cargo test -p cortex-api --locked             # server contract tests (needs PostgreSQL on 127.0.0.1)
 ```
 
 Target specific crates; full-workspace builds are slow. The root `Cargo.toml` is generated: edit per-crate manifests.

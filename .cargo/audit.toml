@@ -5,7 +5,7 @@ ignore = [
     # shipped in that crate and is never linked into a Cortex binary.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
-    # rsa 0.9 (Marvin timing attack) has no fixed release. cortex-api uses it only to sign tokens with
-    # its own key; there is no decryption oracle.
+    # rsa 0.9 (Marvin timing attack) has no fixed release. It reaches the client through jsonwebtoken,
+    # which only verifies signatures; there is no decryption oracle.
     "RUSTSEC-2023-0071",
 ]

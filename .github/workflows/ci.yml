@@ -40,7 +40,6 @@ jobs:
     outputs:
       rust: ${{ steps.changes.outputs.rust }}
       client: ${{ steps.changes.outputs.client }}
-      server: ${{ steps.changes.outputs.server }}
       version: ${{ steps.id.outputs.version }}
       build_id: ${{ steps.id.outputs.build_id }}
     steps:
@@ -55,20 +54,18 @@ jobs:
         run: |
           set -euo pipefail
           # Docs, deploy files and non-Rust paths skip every Rust job (and consume no build number).
-          # client: anything the shipped binary is built from; it rebuilds every platform. server: cortex-api
-          # alone, which builds and deploys only cortex-api. A workflow-only change runs the checks only.
+          # client: anything the shipped binary is built from; it rebuilds every platform. A workflow-only
+          # change runs the checks only. The server (cortex-api) is built and deployed from cortex-engine.
           client_paths='^(crates/|prod/|third_party/|bin/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain\.toml$)'
-          server_paths='^cortex-api/'
           if [ -z "${BASE:-}" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            client=true; server=true; rust=true
+            client=true; rust=true
           else
             changed=$(git diff --name-only "$BASE" HEAD)
-            client=false; server=false; rust=false
+            client=false; rust=false
             if grep -qE "$client_paths" <<< "$changed"; then client=true; fi
-            if grep -qE "$server_paths" <<< "$changed"; then server=true; fi
-            if [ "$client$server" != falsefalse ] || grep -q '^\.github/workflows/' <<< "$changed"; then rust=true; fi
+            if [ "$client" = true ] || grep -q '^\.github/workflows/' <<< "$changed"; then rust=true; fi
           fi
-          printf 'rust=%s\nclient=%s\nserver=%s\n' "$rust" "$client" "$server" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\nclient=%s\n' "$rust" "$client" >> "$GITHUB_OUTPUT"
       - name: build id
         id: id
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.changes.outputs.client == 'true'
@@ -104,7 +101,6 @@ jobs:
         if: steps.changes.outputs.rust == 'true'
         with:
           toolchain: 1.94.0                   # = rust-toolchain.toml; the pin is also the MSRV
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: steps.changes.outputs.rust == 'true'
         with:
@@ -125,98 +121,20 @@ jobs:
         if: steps.changes.outputs.rust == 'true'
         with:
           tool: cargo-audit
-      - name: fmt, clippy, check, audit
+      - name: check, audit
         if: steps.changes.outputs.rust == 'true'
         run: |
           set -euo pipefail
-          # Lint scope is cortex-api: harness crates stay rebrand-only, so they are compile-checked, not linted.
-          cargo fmt -p cortex-api --check
-          cargo clippy -p cortex-api --all-targets --locked -- -D warnings
+          # Harness crates stay rebrand-only, so they are compile-checked, not linted.
           cargo check -p cortex-pager-bin --locked
           cargo audit
 
-  # Stage 2, medium, Linux only. Skipped for drafts and non-Rust changes. Tests and coverage share one
-  # instrumented compile (llvm-cov nextest); doctests need their own compile by design.
-  tests:
-    needs: gates
-    if: needs.gates.outputs.rust == 'true' && github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: runner
-          POSTGRES_HOST_AUTH_METHOD: trust
-          POSTGRES_DB: cortex_api_test
-        ports: ["5432:5432"]
-        options: --health-cmd "pg_isready -U runner" --health-interval 5s --health-retries 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
-        with:
-          toolchain: 1.94.0
-          components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: tests-${{ hashFiles('rust-toolchain.toml') }}
-          add-rust-environment-hash-key: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
-        with:
-          tool: cargo-nextest,cargo-llvm-cov
-      - name: tests with coverage
-        run: |
-          set -euo pipefail
-          for db in cortex_api_infer cortex_api_phase4; do psql postgres://127.0.0.1/cortex_api_test -c "CREATE DATABASE $db"; done
-          cargo llvm-cov nextest -p cortex-api --locked --lcov --output-path lcov.info
-          cargo test -p cortex-api --doc --locked
-      - name: end to end with the published client
-        # The released client signs in with an API key at https://llm.imabee.com over TLS and completes
-        # inference through this cortex-api, Caddy with the production edge config and a real model on CPU.
-        # llama.cpp b11371 is the commit production runs; Caddy is production's version.
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          LLAMA_TAG: b11371
-          LLAMA_SHA: db196f9edb3be6297604063b17a0d1a47d579250d5dfb0ded8baa9674f5ef1d1
-          CADDY_VERSION: 2.11.4
-          CADDY_SHA: 527fbf917c39189a1e3b31d34fa955601680b2d5c8055d2a87b8b9588dec7bb9
-          MODEL_URL: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf
-          MODEL_SHA: bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517
-        run: |
-          set -euo pipefail
-          cargo build -p cortex-api --locked
-          T=$RUNNER_TEMP/e2e; mkdir -p "$T"; cd "$T"
-          fetch() { curl -fsSL --retry 3 -o "$2" "$1"; echo "$3  $2" | sha256sum -c --quiet -; }
-          fetch "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz" llama.tar.gz "$LLAMA_SHA"
-          fetch "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_amd64.tar.gz" caddy.tar.gz "$CADDY_SHA"
-          fetch "$MODEL_URL" model.gguf "$MODEL_SHA"
-          tar -xzf llama.tar.gz
-          tar -xzf caddy.tar.gz caddy
-          if ldd "llama-$LLAMA_TAG/llama-server" | grep 'not found'; then exit 1; fi
-          gh release download --repo "$REPO" --pattern 'cortex-[0-9]*-linux-x86_64' --pattern SHA256SUMS
-          client=$(ls cortex-[0-9]*-linux-x86_64)
-          grep " $client\$" SHA256SUMS | sha256sum -c --quiet -
-          chmod +x "$client"
-          printf '127.0.0.1 llm.imabee.com\n::1 llm.imabee.com\n' | sudo tee -a /etc/hosts > /dev/null
-          CORTEX="$T/$client" CORTEX_API="$GITHUB_WORKSPACE/target/debug/cortex-api" \
-            LLAMA_SERVER="$T/llama-$LLAMA_TAG/llama-server" MODEL="$T/model.gguf" CADDY="$T/caddy" \
-            DATABASE_URL=postgres://runner@127.0.0.1/cortex_e2e "$GITHUB_WORKSPACE/cortex-api/tests/e2e/run.sh"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage
-          path: lcov.info
-          retention-days: 7
-
-  # Stage 3, expensive, merge queue only (dormant on this personal-account repo). Native macOS runs the
+  # Stage 2, expensive, merge queue only (dormant on this personal-account repo). Native macOS runs the
   # updater's platform paths that Linux cannot exercise. No native Windows job: upstream's proto build
   # helper is Unix-only, so Windows can only be cross-built, not natively tested, without upstream edits.
   native:
-    needs: tests
-    if: github.event_name == 'merge_group'
+    needs: gates
+    if: github.event_name == 'merge_group' && needs.gates.outputs.rust == 'true'
     runs-on: macos-15                         # 10x minute multiplier: only ever in the merge queue
     timeout-minutes: 45
     steps:
@@ -236,10 +154,10 @@ jobs:
           tool: cargo-nextest
       - run: brew install protobuf && cargo nextest run -p cortex-update --locked
 
-  # Stage 4, release build: main only, client changed, every gate green. One build per target, never
+  # Stage 3, release build: main only, client changed, every gate green. One build per target, never
   # repeated elsewhere: publish, deploy and promote only move these artifacts.
   build:
-    needs: [gates, tests]
+    needs: gates
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gates.outputs.client == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -252,7 +170,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - platform: linux-x86_64          # native, cheapest x86 runner; also builds cortex-api
+          - platform: linux-x86_64          # native, cheapest x86 runner
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             protoc: linux-x86_64
@@ -328,7 +246,6 @@ jobs:
           [ -z "$PORTABLE" ] || export RUSTFLAGS="$PORTABLE"
           build=(build); [ "$XWIN" = true ] && build=(xwin build)
           cargo "${build[@]}" --profile release-dist --locked --target "$TARGET" -p cortex-pager-bin --features release-dist
-          if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then cargo build --release --locked --target "$TARGET" -p cortex-api; fi
       - name: package
         env:
           TARGET: ${{ matrix.target }}
@@ -343,7 +260,6 @@ jobs:
           # Native legs prove the stamp; the Windows exe is cross-built and has no runner to execute it.
           [ -n "$EXE" ] || "./$bin" --version | grep -q "^cortex $CORTEX_VERSION ($(git rev-parse --short=12 HEAD))"
           zstd -19 -q -T0 -k "$bin"
-          [ "$TARGET" != x86_64-unknown-linux-gnu ] || install -m 0755 "target/$TARGET/release/cortex-api" "out/cortex-api-$BUILD_ID-linux-x86_64"
           (cd out && for f in *; do shasum -a 256 "$f" > "$f.sha256"; done)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -353,7 +269,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  # Stage 5, publish: runs once, after every target built. Moves artifacts unchanged; compiles nothing.
+  # Stage 4, publish: runs once, after every target built. Moves artifacts unchanged; compiles nothing.
   publish:
     needs: [gates, build]
     runs-on: ubuntu-24.04
@@ -409,7 +325,7 @@ jobs:
               --title "Cortex $BUILD_ID" --generate-notes
           fi
 
-  # Stage 6, deploy: every published build goes to the harness's update flow on the production host.
+  # Stage 5, deploy: every published build goes to the harness's update flow on the production host.
   # Nobody tags or dispatches anything; a failed check rolls the host back and nothing is promoted.
   deploy:
     needs: [gates, publish]
@@ -445,7 +361,7 @@ jobs:
             f="cortex-$BUILD-$p"; [ "$p" = windows-x86_64 ] && f="$f.exe"
             [ -s "$f" ] && [ -s "$f.zst" ] || { echo "missing $f" >&2; exit 1; }
           done
-          chmod +x "cortex-$BUILD-linux-$(uname -m)" "cortex-api-$BUILD-linux-x86_64"
+          chmod +x "cortex-$BUILD-linux-$(uname -m)"
           "./cortex-$BUILD-linux-$(uname -m)" --version < /dev/null | grep -q "^cortex $VERSION "
       - name: publish to the update feed
         run: |
@@ -457,20 +373,10 @@ jobs:
           for f in "$A"/cortex-"$BUILD"-*; do n=${f##*/}; put "$f" "$DIST/cortex-$VERSION-${n#cortex-"$BUILD"-}"; done
           for f in "$A/$VERSION".external.*; do put "$f" "$DIST/changelogs/${f##*/}"; done
           for f in install.sh install.ps1 install-enterprise.sh install-enterprise.ps1; do put "$S/$f" "$DIST/$f"; done
-      - name: switch cortex-api
+      - name: record the previous version
         run: |
           set -euo pipefail
-          printf 'PREV_REL=%s\nPREV_VER=%s\n' \
-            "$(readlink -f /opt/cortex/current)" "$(tr -d '[:space:]' < "$DIST/stable" 2>/dev/null || true)" > "$RUNNER_TEMP/prev.env"
-          rel=/opt/cortex/releases/$(date -u +%Y%m%dT%H%M%SZ)
-          install -d "$rel"
-          install -m 0755 "$RUNNER_TEMP/art/cortex-api-$BUILD-linux-x86_64" "$rel/cortex-api"
-          touch "$RUNNER_TEMP/api-switched"
-          sudo -n /usr/bin/ln -sfn "$rel" /opt/cortex/current
-          sudo -n /usr/bin/systemctl restart cortex-api.service
-          for _ in $(seq 150); do curl -sf -m 2 http://127.0.0.1:8787/readyz > /dev/null && exit 0; sleep 2; done
-          echo "cortex-api did not become ready" >&2
-          exit 1
+          printf 'PREV_VER=%s\n' "$(tr -d '[:space:]' < "$DIST/stable" 2>/dev/null || true)" > "$RUNNER_TEMP/prev.env"
       - name: point stable at the build
         run: |
           set -euo pipefail
@@ -522,26 +428,21 @@ jobs:
             grep -qxF "$v" <<< "$keep" && continue
             rm -f "$f" "$DIST/changelogs/$v.external.md" "$DIST/changelogs/$v.external.json"
           done
-          find /opt/cortex/releases -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
       - name: roll back
         if: failure()
         run: |
           set -uo pipefail
           [ -f "$RUNNER_TEMP/prev.env" ] || exit 0
-          PREV_REL="" PREV_VER=""
+          PREV_VER=""
           . "$RUNNER_TEMP/prev.env"
           if [ -n "$PREV_VER" ]; then
             printf '%s\n' "$PREV_VER" > "$DIST/stable.part" && mv -f "$DIST/stable.part" "$DIST/stable"
           else
             rm -f "$DIST/stable"
           fi
-          if [ -f "$RUNNER_TEMP/api-switched" ] && [ -d "$PREV_REL" ]; then
-            sudo -n /usr/bin/ln -sfn "$PREV_REL" /opt/cortex/current
-            sudo -n /usr/bin/systemctl restart cortex-api.service
-          fi
           echo "rolled back to ${PREV_VER:-the configured version}" >&2
 
-  # Stage 7, promote: only after users have the build. Tags vX.Y.Z on the commit and republishes the same
+  # Stage 6, promote: only after users have the build. Tags vX.Y.Z on the commit and republishes the same
   # bytes as the latest release, so the next build's version starts from it. No compilation.
   promote:
     needs: [gates, deploy]
@@ -575,83 +476,10 @@ jobs:
               --title "Cortex $STABLE" --notes "Build ${BUILD_TAG#v}, deployed to the update feed. Install: \`curl -fsSL https://llm.imabee.com/cli/install.sh | bash\`"
           fi
 
-  # Server-only change (cortex-api, no client path): build cortex-api alone, then deploy it alone. The
-  # clients, the update feed and the version are untouched, so nothing waits on the platform builds.
-  api-build:
-    needs: [gates, tests]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gates.outputs.client != 'true' && needs.gates.outputs.server == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
-        with:
-          toolchain: 1.94.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: api-release-${{ hashFiles('rust-toolchain.toml') }}
-          add-rust-environment-hash-key: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: build
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --target x86_64-unknown-linux-gnu -p cortex-api
-          mkdir out
-          install -m 0755 target/x86_64-unknown-linux-gnu/release/cortex-api out/cortex-api
-          (cd out && sha256sum cortex-api > cortex-api.sha256)
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cortex-api-${{ github.sha }}
-          path: out/*
-          retention-days: 7
-          compression-level: 0
-          if-no-files-found: error
-
-  api-deploy:
-    needs: [gates, api-build]
-    runs-on: [self-hosted, cortex-prod]
-    environment: production
-    timeout-minutes: 30
-    concurrency:
-      group: deploy
-      cancel-in-progress: false
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cortex-api-${{ github.sha }}
-          path: ${{ runner.temp }}/api
-      - name: switch cortex-api
-        run: |
-          set -euo pipefail
-          A=$RUNNER_TEMP/api
-          (cd "$A" && sha256sum -c cortex-api.sha256)
-          printf 'PREV_REL=%s\n' "$(readlink -f /opt/cortex/current)" > "$RUNNER_TEMP/prev.env"
-          rel=/opt/cortex/releases/$(date -u +%Y%m%dT%H%M%SZ)
-          install -d "$rel"
-          install -m 0755 "$A/cortex-api" "$rel/cortex-api"
-          touch "$RUNNER_TEMP/api-switched"
-          sudo -n /usr/bin/ln -sfn "$rel" /opt/cortex/current
-          sudo -n /usr/bin/systemctl restart cortex-api.service
-          for _ in $(seq 150); do curl -sf -m 2 http://127.0.0.1:8787/readyz > /dev/null && break; sleep 2; done
-          curl -sf -m 15 https://llm.imabee.com/readyz > /dev/null
-      - name: roll back
-        if: failure()
-        run: |
-          set -uo pipefail
-          [ -f "$RUNNER_TEMP/api-switched" ] && [ -f "$RUNNER_TEMP/prev.env" ] || exit 0
-          PREV_REL=""
-          . "$RUNNER_TEMP/prev.env"
-          [ -d "$PREV_REL" ] || exit 0
-          sudo -n /usr/bin/ln -sfn "$PREV_REL" /opt/cortex/current
-          sudo -n /usr/bin/systemctl restart cortex-api.service
-          echo "rolled back to $PREV_REL" >&2
-
   # Single required status check for branch protection and auto-merge.
   ci-ok:
     if: always()
-    needs: [gates, tests, native, build, publish, deploy, promote, api-build, api-deploy]
+    needs: [gates, native, build, publish, deploy, promote]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
